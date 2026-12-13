@@ -1,7 +1,7 @@
 import type { Engine } from './engine.ts';
 import type { Editor } from './editor.ts';
 import { componentFor } from './component.ts';
-import { InlinePreedit } from './inline-preedit.ts';
+import { InlinePreedit, topLayerContainer } from './inline-preedit.ts';
 
 const labels = { ascii: 'A', hiragana: 'あ', katakana: 'ア', fullwidth: 'Ａ' };
 const directPreeditDelay = 120;
@@ -10,7 +10,9 @@ export class UI {
   readonly host = document.createElement('div');
   readonly root: ShadowRoot;
   readonly panel: HTMLDivElement;
-  readonly settings: HTMLDivElement;
+  readonly settings: HTMLDialogElement;
+  onCancel = (): void => {};
+  private lastEditor: Editor | null = null;
   private readonly inlinePreedit: InlinePreedit;
   private status = '';
   private modeNotice = false;
@@ -23,7 +25,7 @@ export class UI {
   private refresh = (): void => {};
   constructor(onToggle: () => void) {
     this.host.style.cssText =
-      'all:initial;font:14px/1.5 system-ui,sans-serif;color:#182331;color-scheme:light;position:fixed;inset:0;pointer-events:none;z-index:2147483647';
+      'all:initial;font:14px/1.5 system-ui,sans-serif;color:#182331;color-scheme:light;position:fixed;inset:0;margin:0;border:0;padding:0;width:auto;height:auto;background:transparent;pointer-events:none;z-index:2147483647';
     this.root = this.host.attachShadow({ mode: 'closed' });
     const style = document.createElement('style');
     style.textContent = `
@@ -36,12 +38,12 @@ export class UI {
       .panel{position:fixed;max-width:min(320px,calc(100vw - 16px));overflow:hidden;background:#fff;
         border:1px solid #9caec1;box-shadow:0 3px 16px #0002;border-radius:5px;padding:4px 6px;pointer-events:auto}
       .head{display:flex;gap:6px;align-items:center;min-width:0}.head button{flex:none;padding:0 4px;font-size:12px;line-height:20px}
-      .preedit{font-size:14px;line-height:22px;white-space:pre;overflow:hidden;text-overflow:ellipsis}
+      .preedit{font-size:14px;line-height:22px;white-space:pre;overflow:hidden}
       .candidates{margin-top:2px;display:flex;gap:3px;overflow-x:auto;scrollbar-width:none}
       .candidates::-webkit-scrollbar{display:none}.candidates button{flex:none;padding:0 5px;line-height:22px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.selected{background:#146cbd;color:white}
       .status{max-width:100%;font-size:12px;line-height:22px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
       .note{color:#536476;font-size:12px;margin-top:5px;max-width:480px}
-      .backdrop{position:fixed;inset:0;background:#0005;pointer-events:auto;display:grid;place-items:center}
+      .backdrop::backdrop{background:#0005}.backdrop{color:inherit;font:inherit;background:transparent;position:fixed;inset:0;max-height:none;max-width:none;width:100%;height:100%;border:none;padding:0;pointer-events:auto;display:grid;place-items:center}
       .dialog{background:white;border-radius:10px;padding:24px;width:min(590px,95vw);max-height:90vh;overflow:auto}
       h2{margin:0 0 12px;font-size:20px}p{margin:10px 0}label{display:block;margin:12px 0}
       input[type=text]{width:100%;padding:8px;border:1px solid #9caec1;border-radius:5px}
@@ -56,11 +58,53 @@ export class UI {
     this.panel.addEventListener('click', (e) => {
       if ((e.target as HTMLElement).closest('[data-toggle]')) onToggle();
     });
-    this.settings = document.createElement('div');
+    this.settings = document.createElement('dialog');
+    this.settings.addEventListener('cancel', (e) => {
+      e.preventDefault();
+      this.onCancel();
+    });
+    this.settings.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onCancel();
+      }
+      if (e.key !== 'Tab') return;
+      const focusable = Array.from(
+        this.settings.querySelectorAll<HTMLElement>('input, select, button'),
+      );
+      const index = focusable.findIndex((item) => item === this.root.activeElement);
+      const next = index + (e.shiftKey ? -1 : 1);
+      if (next < 0 || next >= focusable.length) {
+        e.preventDefault();
+        focusable.at(next < 0 ? -1 : 0)?.focus();
+      }
+    });
     this.settings.className = 'backdrop';
     this.settings.hidden = true;
     this.root.append(this.panel, this.settings);
     document.documentElement.append(this.host);
+  }
+  // A modal makes its siblings inert. Keep the whole IME inside the
+  // top-layer owner and use viewport coordinates even in transformed dialogs.
+  private mount(editor: Editor | null): void {
+    const container = editor?.isConnected ? topLayerContainer(editor) : null;
+    const parent = container ?? document.documentElement;
+    if (this.host.parentElement !== parent) {
+      this.host.popover = container ? 'manual' : null;
+      parent.append(this.host);
+    }
+    if (
+      container &&
+      typeof this.host.showPopover === 'function' &&
+      !this.host.matches(':popover-open')
+    )
+      this.host.showPopover();
+  }
+  clearMessage(): void {
+    clearTimeout(this.statusTimer);
+    this.status = '';
   }
   message(text: string): void {
     this.status = text;
@@ -70,9 +114,18 @@ export class UI {
       this.refresh();
     }, 3500);
   }
-  render(engine: Engine, editor: Editor | null, choose: (index: number) => void): void {
-    this.refresh = () => this.render(engine, editor, choose);
-    if (engine.mode !== this.lastMode) {
+  render(
+    engine: Engine,
+    editor: Editor | null,
+    choose: (index: number) => void,
+    recover?: () => void,
+  ): void {
+    this.refresh = () => this.render(engine, editor, choose, recover);
+    if (this.settings.hidden) this.mount(editor);
+    const focused = editor !== this.lastEditor;
+    if (focused) this.clearMessage();
+    this.lastEditor = editor;
+    if (engine.mode !== this.lastMode || (focused && editor && engine.mode !== 'ascii')) {
       this.lastMode = engine.mode;
       this.modeNotice = true;
       clearTimeout(this.modeTimer);
@@ -83,8 +136,10 @@ export class UI {
     }
     this.renderInline(engine, editor);
     const direct = engine.phase === 'direct';
-    const canShow = !!editor && this.settings.hidden && !(direct && engine.mode === 'hiragana');
-    const directPending = canShow && direct ? engine.romaji.pending : '';
+    if (engine.active) this.modeNotice = false;
+    const canShow = !!editor && this.settings.hidden;
+    const directPending =
+      canShow && direct && engine.mode !== 'hiragana' ? engine.romaji.pending : '';
     if (directPending !== this.directPending) {
       this.directPending = directPending;
       clearTimeout(this.directTimer);
@@ -98,7 +153,7 @@ export class UI {
       }
     }
     const preeditText = direct && !this.showDirectPreedit ? '' : engine.preedit;
-    const hidden = !canShow || !(preeditText || this.modeNotice || this.status);
+    const hidden = !canShow || !(preeditText || this.modeNotice || this.status || recover);
     if (this.panel.hidden !== hidden) this.panel.hidden = hidden;
     if (!editor || hidden) return;
     this.panel.replaceChildren();
@@ -138,17 +193,27 @@ export class UI {
             (candidates.clientWidth - selected.offsetWidth) / 2,
         );
     }
-    if (this.status && !engine.active) {
+    if (recover && !engine.active) {
+      const restore = document.createElement('button');
+      restore.textContent = '未反映の入力をここに復元';
+      restore.addEventListener('click', recover);
+      head.append(restore);
+    }
+    if (this.status) {
       // Notices share the preedit row so candidates never create a third row.
       const note = document.createElement('span');
       note.className = 'status';
       note.textContent = this.status;
       note.title = this.status;
       note.setAttribute('role', 'status');
-      preedit.replaceWith(note);
+      if (engine.active) head.append(note);
+      else preedit.replaceWith(note);
     }
-    const rect = (componentFor(editor)?.root ?? editor).getBoundingClientRect();
-    // Anchor at the field edge; a caret mirror would mismeasure rich editors.
+    this.panel.style.left = '8px';
+    const rect =
+      this.inlinePreedit.measure(editor)?.caret ??
+      (componentFor(editor)?.root ?? editor).getBoundingClientRect();
+    preedit.scrollLeft = preedit.scrollWidth;
     this.panel.style.left =
       Math.max(8, Math.min(rect.left, innerWidth - this.panel.offsetWidth - 8)) + 'px';
     const height = this.panel.offsetHeight;
@@ -168,20 +233,23 @@ export class UI {
   }
   dialog(title: string): HTMLDivElement {
     this.settings.replaceChildren();
+    if (!this.host.isConnected) this.mount(null);
     this.settings.hidden = false;
     this.inlinePreedit.render(null);
     this.panel.hidden = true;
     const dialog = document.createElement('div');
     dialog.className = 'dialog';
-    dialog.setAttribute('role', 'dialog');
-    dialog.setAttribute('aria-modal', 'true');
+    this.settings.setAttribute('aria-label', title);
     const heading = document.createElement('h2');
     heading.textContent = title;
     dialog.append(heading);
     this.settings.append(dialog);
+    this.settings.showModal();
     return dialog;
   }
   close(): void {
+    this.settings.close();
     this.settings.hidden = true;
+    this.onCancel = () => {};
   }
 }

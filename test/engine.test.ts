@@ -12,6 +12,12 @@ function make() {
   engine.handle('C-j');
   return engine;
 }
+function accept(engine: Engine): void {
+  const entry = engine.takeLearning();
+  assert.ok(entry);
+  engine.dictionary.learn(entry.key, entry.text);
+  assert.equal(engine.takeLearning(), undefined);
+}
 function type(engine: Engine, text: string): string {
   return [...text].map((key) => engine.handle(key).committed).join('');
 }
@@ -44,6 +50,8 @@ test('Shift begins reading; Space selects, x backs up, Enter confirms and learns
   assert.equal(e.preedit, '▼漢字');
   e.handle(' ');
   assert.equal(e.handle('Enter').committed, '感じ');
+  assert.equal(e.dictionary.lookup('かんじ')[0]?.text, '漢字');
+  accept(e);
   assert.equal(e.phase, 'direct');
   type(e, 'Kanji ');
   assert.equal(e.preedit, '▼感じ');
@@ -70,7 +78,7 @@ test('number keys select and commit candidates on the visible candidate page', (
   missing.dictionary.base.set('ためし', candidates);
   type(missing, 'Tameshi ');
   for (let index = 0; index < 5; index++) missing.handle(' ');
-  assert.equal(missing.handle('5').committed, '');
+  assert.deepEqual(missing.handle('5'), { handled: true, committed: '', invalidCandidate: true });
   assert.equal(missing.phase, 'candidate');
   assert.equal(missing.preedit, '▼候補6');
 });
@@ -219,12 +227,14 @@ test('registration request does not destroy reading or okuri; registered words p
   type(e, 'Michi ');
   assert.equal(e.handle(' ').registration?.key, 'みち');
   assert.equal(e.register('道'), '道');
+  accept(e);
   type(e, 'Michi ');
   assert.equal(e.preedit, '▼道');
   e.handle('Enter');
   type(e, 'NeMu');
   assert.equal(e.handle(' ').registration?.key, 'ねm');
   assert.equal(e.register('眠'), '眠む');
+  accept(e);
   assert.equal(e.dictionary.lookup('ねm')[0]?.text, '眠');
 });
 test('Enter commits pending n; idle Enter and idle Escape are left to the page', () => {

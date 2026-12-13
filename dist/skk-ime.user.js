@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SKK Browser IME
 // @namespace    cc.tani.skk-userscript
-// @version      0.3.13
+// @version      0.3.14
 // @description  Local SKK Japanese input; TypeScript, skkeleton kana rules, local dictionaries
 // @match        https://*/*
 // @match        http://*/*
@@ -102,6 +102,58 @@ misrepresented as being the original software.
 			return ";; SKK userscript personal dictionary (UTF-8)\n" + Object.entries(this.user).map(([key, values]) => `${key} /${values.join("/")}/`).join("\n") + "\n";
 		}
 	};
+	// src/edits.ts
+	var Edits = class {
+		parts = [];
+		append(text, learning) {
+			if (text) this.parts.push({
+				text,
+				learning
+			});
+		}
+		get text() {
+			return this.parts.map((part) => part.text).join("");
+		}
+		backspace() {
+			const last = this.parts.at(-1);
+			if (!last) return;
+			const chars = Array.from(last.text);
+			chars.pop();
+			if (!chars.length) this.parts.pop();
+			else {
+				last.text = chars.join("");
+				last.learning = void 0;
+			}
+		}
+		accept(learn) {
+			for (const { learning } of this.parts) if (learning) learn(learning.key, learning.text);
+			this.parts.length = 0;
+		}
+	};
+	// src/editors/native/input.ts
+	function exceedsLimit(field, text) {
+		const selected = (field.selectionEnd ?? 0) - (field.selectionStart ?? 0);
+		return field.maxLength >= 0 && field.value.length - selected + text.length > field.maxLength;
+	}
+	function insertInput(editor, text) {
+		const start = editor.selectionStart ?? 0;
+		const end = editor.selectionEnd ?? start;
+		const next = editor.value.slice(0, start) + text + editor.value.slice(end);
+		if (exceedsLimit(editor, text)) return false;
+		if (!editor.matches(":focus")) {
+			editor.setRangeText(text, start, end, "end");
+			editor.dispatchEvent(new InputEvent("input", {
+				bubbles: true,
+				composed: true,
+				inputType: "insertText",
+				data: text
+			}));
+			if (editor.value !== next) return false;
+			editor.dispatchEvent(new Event("change", { bubbles: true }));
+			return true;
+		}
+		return editor.ownerDocument.execCommand("insertText", false, text) && editor.value === next;
+	}
 	// src/kana-table.ts
 	var kanaTable = [
 		["!", ["！", ""]],
@@ -487,6 +539,13 @@ misrepresented as being the original software.
 		candidates = [];
 		index = 0;
 		output = "";
+		learning;
+		invalidCandidate = false;
+		takeLearning() {
+			const entry = this.learning;
+			this.learning = void 0;
+			return entry;
+		}
 		request;
 		dictionary;
 		constructor(dictionary) {
@@ -526,7 +585,10 @@ misrepresented as being the original software.
 			let text;
 			if (this.phase === "candidate") {
 				const candidate = this.candidates[this.index];
-				this.dictionary.learn(this.key, candidate.text);
+				this.learning = {
+					key: this.key,
+					text: candidate.text
+				};
 				text = candidate.text + this.display(this.okuri);
 			} else text = this.display(this.reading + this.okuri + tail);
 			this.reset();
@@ -534,7 +596,10 @@ misrepresented as being the original software.
 		}
 		register(text) {
 			if (!text || /[\r\n/;]/.test(text)) return "";
-			this.dictionary.learn(this.key, text);
+			this.learning = {
+				key: this.key,
+				text
+			};
 			const result = text + this.display(this.okuri);
 			this.reset();
 			return result;
@@ -562,8 +627,10 @@ misrepresented as being the original software.
 		handle(key) {
 			this.output = "";
 			this.request = void 0;
+			this.invalidCandidate = false;
 			return {
 				handled: this.process(key),
+				...this.invalidCandidate ? { invalidCandidate: true } : {},
 				committed: this.output,
 				...this.request ? { registration: this.request } : {}
 			};
@@ -604,7 +671,10 @@ misrepresented as being the original software.
 			if (this.phase === "candidate") {
 				if (/^[1-5]$/.test(key)) {
 					const selected = Math.floor(this.index / 5) * 5 + Number(key) - 1;
-					if (selected >= this.candidates.length) return true;
+					if (selected >= this.candidates.length) {
+						this.invalidCandidate = true;
+						return true;
+					}
 					this.index = selected;
 					this.output += this.finish();
 					return true;
@@ -725,25 +795,17 @@ misrepresented as being the original software.
 		}
 		return true;
 	}
-	// src/editors/native/input.ts
-	function insertInput(editor, text) {
-		const start = editor.selectionStart ?? 0;
-		const end = editor.selectionEnd ?? start;
-		const next = editor.value.slice(0, start) + text + editor.value.slice(end);
-		const proto = editor instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
-		Object.getOwnPropertyDescriptor(proto, "value").set.call(editor, next);
-		editor.setSelectionRange(start + text.length, start + text.length);
-		editor.dispatchEvent(new InputEvent("input", {
+	// src/editors/monaco/textarea.ts
+	function insertTextarea(element, text) {
+		if (!(element instanceof HTMLTextAreaElement)) return false;
+		element.setRangeText(text, element.selectionStart, element.selectionEnd, "end");
+		element.dispatchEvent(new InputEvent("input", {
 			bubbles: true,
 			composed: true,
 			inputType: "insertText",
 			data: text
 		}));
 		return true;
-	}
-	// src/editors/monaco/textarea.ts
-	function insertTextarea(element, text) {
-		return element instanceof HTMLTextAreaElement && insertInput(element, text);
 	}
 	// src/editors/monaco/index.ts
 	var adapter$7 = {
@@ -977,9 +1039,14 @@ misrepresented as being the original software.
 		});
 		root.dispatchEvent(event);
 		if (!event.defaultPrevented) return false;
-		return { applied() {
+		let sawExpected = false;
+		return { status() {
+			if (!root.isConnected) return "replaced";
+			const actual = draftText(contents(root).cloneContents());
+			if (actual !== expected) return actual === before && !sawExpected ? "pending" : "replaced";
+			sawExpected = true;
 			const current = currentRange(root);
-			return root.isConnected && current?.collapsed === true && draftText(contents(root).cloneContents()) === expected && offsetAt(root, current.startContainer, current.startOffset) === start + text.length;
+			return current?.collapsed && offsetAt(root, current.startContainer, current.startOffset) === start + text.length ? "applied" : "pending";
 		} };
 	}
 	var adapter$1 = {
@@ -1249,7 +1316,8 @@ misrepresented as being the original software.
 				inputType: "insertText",
 				data: text
 			});
-			if (!editor.dispatchEvent(before) || !this.valid()) return false;
+			const focused = editor.matches(":focus");
+			if (!editor.dispatchEvent(before) || !this.valid() || focused && !editor.matches(":focus")) return false;
 			if (editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement) return insertInput(editor, text);
 			const range = currentRange(editor);
 			return range ? insertContenteditable(editor, text, range, selectionFor(editor)) : false;
@@ -1410,10 +1478,7 @@ ime /IME;Input Method Editor/
 		return null;
 	}
 	var InlinePreedit = class {
-		root;
 		element = document.createElement("span");
-		portal = document.createElement("span");
-		portalRoot = this.portal.attachShadow({ mode: "closed" });
 		sizeObserver = new ResizeObserver(() => this.render(this.editor, this.text));
 		observedRoot = null;
 		mirror = document.createElement("div");
@@ -1427,11 +1492,8 @@ ime /IME;Input Method Editor/
 		editor = null;
 		text = "";
 		constructor(root) {
-			this.root = root;
 			this.element.className = "inline-preedit";
 			this.element.style.cssText = "position:fixed;white-space:pre;pointer-events:none;text-decoration:underline;text-underline-offset:0.15em;background:Canvas";
-			this.portal.style.cssText = "all:initial;position:fixed;inset:0;width:auto;height:auto;margin:0;padding:0;border:0;background:transparent;pointer-events:none;z-index:2147483647";
-			if (typeof this.portal.showPopover === "function") this.portal.popover = "manual";
 			this.element.hidden = true;
 			this.element.setAttribute("aria-hidden", "true");
 			this.fieldPlaceholderStyle.textContent = "[data-skk-inline-preedit]::placeholder { color: transparent !important; text-shadow: none !important }";
@@ -1500,22 +1562,8 @@ ime /IME;Input Method Editor/
 			this.observedRoot = root;
 			if (root) this.sizeObserver.observe(root);
 		}
-		mount(container) {
-			if (!container) {
-				if (this.element.parentNode === this.portalRoot) {
-					this.root.append(this.element);
-					this.portal.remove();
-				}
-				return;
-			}
-			if (this.portal.parentElement === container) return;
-			container.append(this.portal);
-			this.portalRoot.append(this.element);
-			if (typeof this.portal.showPopover === "function") this.portal.showPopover();
-		}
 		hide() {
 			this.element.hidden = true;
-			this.mount(null);
 			this.updateFieldPlaceholder(null);
 			if (this.slackPlaceholder) this.slackPlaceholder.disabled = true;
 		}
@@ -1541,6 +1589,30 @@ ime /IME;Input Method Editor/
 			}
 			this.slackPlaceholder.disabled = false;
 		}
+		measure(editor) {
+			const component = componentFor(editor);
+			const root = component?.root ?? editor;
+			const slack = component?.kind === "slack" && root.matches(".ql-editor");
+			const cursorSelector = component?.kind === "monaco" ? ".cursors-layer .cursor" : component?.kind === "codemirror5" ? ".CodeMirror-cursor" : component?.kind === "codemirror6" ? ".cm-cursor-primary" : null;
+			const visibleCursor = (cursorSelector ? root.querySelector(cursorSelector) : null)?.getBoundingClientRect();
+			const componentCaret = visibleCursor?.height ? visibleCursor : null;
+			const field = editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement;
+			const rich = !field && !componentCaret ? richCaret(editor) : null;
+			if (!field && !componentCaret && !rich) return null;
+			const surface = componentCaret ? root.querySelector(".view-lines, .CodeMirror-code, .cm-content") ?? root : rich?.surface ?? editor;
+			const style = getComputedStyle(surface);
+			const bounds = root.getBoundingClientRect();
+			const caret = componentCaret ?? (field ? this.fieldCaret(editor, editor.getBoundingClientRect(), style) : rich.rect);
+			if (!bounds.width || !bounds.height || caret.left < bounds.left || caret.left > bounds.right || caret.bottom <= bounds.top || caret.top >= bounds.bottom) return null;
+			return {
+				caret,
+				bounds,
+				style,
+				slack,
+				root,
+				surface
+			};
+		}
 		position() {
 			const editor = this.editor;
 			if (!editor?.isConnected) {
@@ -1549,32 +1621,18 @@ ime /IME;Input Method Editor/
 				this.hide();
 				return;
 			}
-			const component = componentFor(editor);
-			const root = component?.root ?? editor;
-			this.watchSize(root);
-			const slack = component?.kind === "slack" && root.matches(".ql-editor");
+			const position = this.measure(editor);
+			this.watchSize(componentFor(editor)?.root ?? editor);
+			if (!position) {
+				this.hide();
+				return;
+			}
+			const { caret, bounds, style, slack, root, surface } = position;
 			this.watchSlack(slack ? root : null);
-			const cursorSelector = component?.kind === "monaco" ? ".cursors-layer .cursor" : component?.kind === "codemirror5" ? ".CodeMirror-cursor" : component?.kind === "codemirror6" ? ".cm-cursor-primary" : null;
-			const visibleCursor = (cursorSelector ? root.querySelector(cursorSelector) : null)?.getBoundingClientRect();
-			const componentCaret = visibleCursor?.height ? visibleCursor : null;
-			const field = editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement;
-			const rich = !field && !componentCaret ? richCaret(editor) : null;
-			if (!field && !componentCaret && !rich) {
-				this.hide();
-				return;
-			}
-			const surface = componentCaret ? root.querySelector(".view-lines, .CodeMirror-code, .cm-content") ?? root : rich?.surface ?? editor;
-			const style = getComputedStyle(surface);
-			const bounds = root.getBoundingClientRect();
-			const caret = componentCaret ?? (field ? this.fieldCaret(editor, editor.getBoundingClientRect(), style) : rich.rect);
-			if (!bounds.width || !bounds.height || caret.left < bounds.left || caret.left > bounds.right || caret.bottom <= bounds.top || caret.top >= bounds.bottom) {
-				this.hide();
-				return;
-			}
 			if (slack) this.hideSlackPlaceholder();
 			else if (this.slackPlaceholder) this.slackPlaceholder.disabled = true;
+			const field = editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement;
 			this.updateFieldPlaceholder(field && editor.matches(":placeholder-shown") ? editor : null);
-			this.mount(topLayerContainer(editor));
 			const preview = this.element;
 			copyStyle(preview, style, textStyle);
 			preview.style.color = style.color;
@@ -1586,7 +1644,12 @@ ime /IME;Input Method Editor/
 			const width = preview.offsetWidth;
 			const left = caret.left - (style.direction === "rtl" ? width : 0);
 			preview.style.left = Math.max(bounds.left, Math.min(left, bounds.right - width)) + "px";
-			preview.style.top = Math.max(bounds.top, caret.top) + "px";
+			const selection = selectionFor(editor);
+			const following = editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement ? editor.value[editor.selectionEnd ?? 0] : selection?.focusNode instanceof Text && selection.focusNode.data[selection.focusOffset];
+			const lift = following && following !== "\n";
+			const top = caret.top - caret.height - 2;
+			preview.style.top = (lift ? top >= 0 ? top : caret.bottom + 2 : Math.max(bounds.top, caret.top)) + "px";
+			preview.style.boxShadow = lift ? "0 1px 4px #0003" : "";
 		}
 	};
 	// src/ui.ts
@@ -1602,6 +1665,8 @@ ime /IME;Input Method Editor/
 		root;
 		panel;
 		settings;
+		onCancel = () => {};
+		lastEditor = null;
 		inlinePreedit;
 		status = "";
 		modeNotice = false;
@@ -1613,7 +1678,7 @@ ime /IME;Input Method Editor/
 		showDirectPreedit = false;
 		refresh = () => {};
 		constructor(onToggle) {
-			this.host.style.cssText = "all:initial;font:14px/1.5 system-ui,sans-serif;color:#182331;color-scheme:light;position:fixed;inset:0;pointer-events:none;z-index:2147483647";
+			this.host.style.cssText = "all:initial;font:14px/1.5 system-ui,sans-serif;color:#182331;color-scheme:light;position:fixed;inset:0;margin:0;border:0;padding:0;width:auto;height:auto;background:transparent;pointer-events:none;z-index:2147483647";
 			this.root = this.host.attachShadow({ mode: "closed" });
 			const style = document.createElement("style");
 			style.textContent = `
@@ -1626,12 +1691,12 @@ ime /IME;Input Method Editor/
       .panel{position:fixed;max-width:min(320px,calc(100vw - 16px));overflow:hidden;background:#fff;
         border:1px solid #9caec1;box-shadow:0 3px 16px #0002;border-radius:5px;padding:4px 6px;pointer-events:auto}
       .head{display:flex;gap:6px;align-items:center;min-width:0}.head button{flex:none;padding:0 4px;font-size:12px;line-height:20px}
-      .preedit{font-size:14px;line-height:22px;white-space:pre;overflow:hidden;text-overflow:ellipsis}
+      .preedit{font-size:14px;line-height:22px;white-space:pre;overflow:hidden}
       .candidates{margin-top:2px;display:flex;gap:3px;overflow-x:auto;scrollbar-width:none}
       .candidates::-webkit-scrollbar{display:none}.candidates button{flex:none;padding:0 5px;line-height:22px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.selected{background:#146cbd;color:white}
       .status{max-width:100%;font-size:12px;line-height:22px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
       .note{color:#536476;font-size:12px;margin-top:5px;max-width:480px}
-      .backdrop{position:fixed;inset:0;background:#0005;pointer-events:auto;display:grid;place-items:center}
+      .backdrop::backdrop{background:#0005}.backdrop{color:inherit;font:inherit;background:transparent;position:fixed;inset:0;max-height:none;max-width:none;width:100%;height:100%;border:none;padding:0;pointer-events:auto;display:grid;place-items:center}
       .dialog{background:white;border-radius:10px;padding:24px;width:min(590px,95vw);max-height:90vh;overflow:auto}
       h2{margin:0 0 12px;font-size:20px}p{margin:10px 0}label{display:block;margin:12px 0}
       input[type=text]{width:100%;padding:8px;border:1px solid #9caec1;border-radius:5px}
@@ -1646,11 +1711,43 @@ ime /IME;Input Method Editor/
 			this.panel.addEventListener("click", (e) => {
 				if (e.target.closest("[data-toggle]")) onToggle();
 			});
-			this.settings = document.createElement("div");
+			this.settings = document.createElement("dialog");
+			this.settings.addEventListener("cancel", (e) => {
+				e.preventDefault();
+				this.onCancel();
+			});
+			this.settings.addEventListener("keydown", (e) => {
+				if (e.isComposing) return;
+				if (e.key === "Escape") {
+					e.preventDefault();
+					e.stopPropagation();
+					this.onCancel();
+				}
+				if (e.key !== "Tab") return;
+				const focusable = Array.from(this.settings.querySelectorAll("input, select, button"));
+				const next = focusable.findIndex((item) => item === this.root.activeElement) + (e.shiftKey ? -1 : 1);
+				if (next < 0 || next >= focusable.length) {
+					e.preventDefault();
+					focusable.at(next < 0 ? -1 : 0)?.focus();
+				}
+			});
 			this.settings.className = "backdrop";
 			this.settings.hidden = true;
 			this.root.append(this.panel, this.settings);
 			document.documentElement.append(this.host);
+		}
+		mount(editor) {
+			const container = editor?.isConnected ? topLayerContainer(editor) : null;
+			const parent = container ?? document.documentElement;
+			if (this.host.parentElement !== parent) {
+				this.host.popover = container ? "manual" : null;
+				parent.append(this.host);
+			}
+			if (container && typeof this.host.showPopover === "function" && !this.host.matches(":popover-open")) this.host.showPopover();
+		}
+		clearMessage() {
+			clearTimeout(this.statusTimer);
+			this.status = "";
 		}
 		message(text) {
 			this.status = text;
@@ -1660,9 +1757,13 @@ ime /IME;Input Method Editor/
 				this.refresh();
 			}, 3500);
 		}
-		render(engine, editor, choose) {
-			this.refresh = () => this.render(engine, editor, choose);
-			if (engine.mode !== this.lastMode) {
+		render(engine, editor, choose, recover) {
+			this.refresh = () => this.render(engine, editor, choose, recover);
+			if (this.settings.hidden) this.mount(editor);
+			const focused = editor !== this.lastEditor;
+			if (focused) this.clearMessage();
+			this.lastEditor = editor;
+			if (engine.mode !== this.lastMode || focused && editor && engine.mode !== "ascii") {
 				this.lastMode = engine.mode;
 				this.modeNotice = true;
 				clearTimeout(this.modeTimer);
@@ -1673,8 +1774,9 @@ ime /IME;Input Method Editor/
 			}
 			this.renderInline(engine, editor);
 			const direct = engine.phase === "direct";
-			const canShow = !!editor && this.settings.hidden && !(direct && engine.mode === "hiragana");
-			const directPending = canShow && direct ? engine.romaji.pending : "";
+			if (engine.active) this.modeNotice = false;
+			const canShow = !!editor && this.settings.hidden;
+			const directPending = canShow && direct && engine.mode !== "hiragana" ? engine.romaji.pending : "";
 			if (directPending !== this.directPending) {
 				this.directPending = directPending;
 				clearTimeout(this.directTimer);
@@ -1685,7 +1787,7 @@ ime /IME;Input Method Editor/
 				}, directPreeditDelay);
 			}
 			const preeditText = direct && !this.showDirectPreedit ? "" : engine.preedit;
-			const hidden = !canShow || !(preeditText || this.modeNotice || this.status);
+			const hidden = !canShow || !(preeditText || this.modeNotice || this.status || recover);
 			if (this.panel.hidden !== hidden) this.panel.hidden = hidden;
 			if (!editor || hidden) return;
 			this.panel.replaceChildren();
@@ -1719,15 +1821,24 @@ ime /IME;Input Method Editor/
 				const selected = candidates.querySelector(".selected");
 				if (selected) candidates.scrollLeft = Math.max(0, selected.offsetLeft - candidates.offsetLeft - (candidates.clientWidth - selected.offsetWidth) / 2);
 			}
-			if (this.status && !engine.active) {
+			if (recover && !engine.active) {
+				const restore = document.createElement("button");
+				restore.textContent = "未反映の入力をここに復元";
+				restore.addEventListener("click", recover);
+				head.append(restore);
+			}
+			if (this.status) {
 				const note = document.createElement("span");
 				note.className = "status";
 				note.textContent = this.status;
 				note.title = this.status;
 				note.setAttribute("role", "status");
-				preedit.replaceWith(note);
+				if (engine.active) head.append(note);
+				else preedit.replaceWith(note);
 			}
-			const rect = (componentFor(editor)?.root ?? editor).getBoundingClientRect();
+			this.panel.style.left = "8px";
+			const rect = this.inlinePreedit.measure(editor)?.caret ?? (componentFor(editor)?.root ?? editor).getBoundingClientRect();
+			preedit.scrollLeft = preedit.scrollWidth;
 			this.panel.style.left = Math.max(8, Math.min(rect.left, innerWidth - this.panel.offsetWidth - 8)) + "px";
 			const height = this.panel.offsetHeight;
 			const bottom = rect.bottom + 5;
@@ -1739,21 +1850,24 @@ ime /IME;Input Method Editor/
 		}
 		dialog(title) {
 			this.settings.replaceChildren();
+			if (!this.host.isConnected) this.mount(null);
 			this.settings.hidden = false;
 			this.inlinePreedit.render(null);
 			this.panel.hidden = true;
 			const dialog = document.createElement("div");
 			dialog.className = "dialog";
-			dialog.setAttribute("role", "dialog");
-			dialog.setAttribute("aria-modal", "true");
+			this.settings.setAttribute("aria-label", title);
 			const heading = document.createElement("h2");
 			heading.textContent = title;
 			dialog.append(heading);
 			this.settings.append(dialog);
+			this.settings.showModal();
 			return dialog;
 		}
 		close() {
+			this.settings.close();
 			this.settings.hidden = true;
+			this.onCancel = () => {};
 		}
 	};
 	// src/resource.ts
@@ -1790,6 +1904,21 @@ ime /IME;Input Method Editor/
 	// src/userscript.ts
 	var SOURCE_KEY = "skk.dictionary.v1";
 	var USER_KEY = "skk.user.v1";
+	var movement = /* @__PURE__ */ new Set([
+		"ArrowLeft",
+		"ArrowRight",
+		"ArrowUp",
+		"ArrowDown",
+		"Home",
+		"End",
+		"PageUp",
+		"PageDown",
+		"Delete"
+	]);
+	function consume(event) {
+		event.preventDefault();
+		event.stopImmediatePropagation();
+	}
 	async function main() {
 		const [source, user, resource] = await Promise.all([
 			GM_getValue(SOURCE_KEY, ""),
@@ -1807,6 +1936,8 @@ ime /IME;Input Method Editor/
 		let bookmark = null;
 		let registering = false;
 		let writing = false;
+		let interrupted = false;
+		const drafts = /* @__PURE__ */ new WeakMap();
 		let pending = null;
 		let normalizing = false;
 		let normalizationId = 0;
@@ -1825,12 +1956,18 @@ ime /IME;Input Method Editor/
 			});
 		}
 		function render() {
+			const target = editor;
+			const draft = target && drafts.get(target);
 			ui.render(engine, editor, (index) => {
 				engine.index = index;
 				commit(engine.finish());
-				save();
 				render();
-			});
+			}, target && draft ? () => {
+				if (target !== editor || pending || engine.active) return;
+				bookmark = new Bookmark(target);
+				if (commit(draft)) drafts.delete(target);
+				render();
+			} : void 0);
 		}
 		function normalize(target) {
 			const component = componentFor(target);
@@ -1850,13 +1987,22 @@ ime /IME;Input Method Editor/
 		}
 		function checkPending() {
 			const edit = pending;
-			if (!edit || editor !== edit.editor || !edit.insertion.applied()) return;
+			if (!edit || editor !== edit.editor) return;
+			const status = edit.insertion.status();
+			if (status === "pending") return;
+			if (status === "replaced") {
+				preserveQueue();
+				interrupt();
+				render();
+				return;
+			}
 			clearPending();
+			accept(edit.sent);
 			bookmark = new Bookmark(edit.editor);
-			if (!commit(edit.queued)) render();
-			else ui.renderInline(engine, editor);
+			if (edit.queued.text) insert(edit.queued);
+			render();
 		}
-		function waitForInsertion(target, insertion) {
+		function waitForInsertion(target, insertion, sent) {
 			const observer = new MutationObserver(checkPending);
 			const checkSelection = () => queueMicrotask(checkPending);
 			observer.observe(target, {
@@ -1869,7 +2015,7 @@ ime /IME;Input Method Editor/
 			const timeout = window.setTimeout(() => {
 				checkPending();
 				if (pending?.insertion !== insertion) return;
-				clearPending();
+				preserveQueue();
 				engine.reset();
 				bookmark = editor ? new Bookmark(editor) : null;
 				ui.message("変換結果の反映を確認できませんでした。");
@@ -1878,7 +2024,8 @@ ime /IME;Input Method Editor/
 			pending = {
 				editor: target,
 				insertion,
-				queued: "",
+				sent,
+				queued: new Edits(),
 				stop() {
 					observer.disconnect();
 					target.ownerDocument.removeEventListener("selectionchange", checkSelection);
@@ -1887,18 +2034,31 @@ ime /IME;Input Method Editor/
 			};
 			queueMicrotask(checkPending);
 		}
+		function preserveQueue() {
+			if (!pending) return;
+			const text = pending.queued.text;
+			if (text) drafts.set(pending.editor, (drafts.get(pending.editor) ?? "") + text);
+			clearPending();
+		}
+		function interrupt() {
+			if (engine.active) {
+				interrupted = true;
+				ui.message("入力位置が変わったため変換を中断しました。");
+			}
+			engine.reset();
+			bookmark = null;
+		}
 		function reconcileInput(target, trusted = false) {
 			if (writing || editor !== target) return;
 			if (pending?.editor === target) {
-				if (!trusted || pending.insertion.applied()) {
+				if (!trusted || pending.insertion.status() === "applied") {
 					queueMicrotask(checkPending);
 					return;
 				}
-				clearPending();
+				preserveQueue();
 			}
 			if (bookmark?.valid() || !trusted && bookmark?.awaitingSlackSelection()) return;
-			engine.reset();
-			bookmark = null;
+			interrupt();
 			normalize(target);
 			render();
 		}
@@ -1912,11 +2072,21 @@ ime /IME;Input Method Editor/
 			context.addEventListener("textupdate", () => reconcileInput(target));
 			context.addEventListener("compositionstart", (event) => startComposition(event, target));
 		}
+		function accept(edits) {
+			edits.accept((key, text) => dictionary.learn(key, text));
+			save();
+		}
 		function commit(text) {
 			if (!text) return true;
-			if (pending && pending.editor === editor) {
-				pending.queued += text;
-				return true;
+			const edits = pending?.queued ?? new Edits();
+			edits.append(text, engine.takeLearning());
+			return !!pending || insert(edits);
+		}
+		function insert(edits) {
+			const text = edits.text;
+			if ((editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement) && !componentFor(editor) && exceedsLimit(editor, text)) {
+				ui.message("文字数制限を超えるため挿入できません。");
+				return false;
 			}
 			if (normalizing && editor) bookmark = new Bookmark(editor);
 			writing = true;
@@ -1927,23 +2097,22 @@ ime /IME;Input Method Editor/
 				writing = false;
 			}
 			if (typeof inserted !== "boolean" && editor) {
-				waitForInsertion(editor, inserted);
+				waitForInsertion(editor, inserted, edits);
 				return true;
 			}
 			if (!inserted) ui.message("変換結果の挿入を確認できませんでした。");
 			bookmark = editor ? new Bookmark(editor) : null;
-			if (inserted && editor) normalize(editor);
+			if (inserted) {
+				accept(edits);
+				if (editor) normalize(editor);
+			}
 			return inserted === true;
 		}
 		function settle() {
 			checkPending();
-			if (pending) {
-				if (pending.queued) ui.message("入力先が変わったため、未反映の入力を取り消しました。");
-				clearPending();
-			} else if (engine.active) {
-				commit(engine.finish());
-				save();
-			}
+			if (engine.active) commit(engine.finish());
+			if (pending) preserveQueue();
+			interrupted = false;
 			engine.reset();
 			bookmark = null;
 			normalizing = false;
@@ -1952,7 +2121,6 @@ ime /IME;Input Method Editor/
 		function toggle() {
 			if (registering) return;
 			commit(engine.setMode(engine.mode === "ascii" ? "hiragana" : "ascii"));
-			save();
 			render();
 		}
 		function button(label, fn) {
@@ -1990,22 +2158,16 @@ ime /IME;Input Method Editor/
 					ui.message("登録中に入力位置が変わったため変換を取り消しました。");
 				}
 				registering = false;
-				if (accept && restored) {
-					commit(engine.register(input.value));
-					save();
-				}
+				if (accept && restored) commit(engine.register(input.value));
 				render();
 			};
 			actions.append(button("登録", () => close(true)), button("取消", () => close(false)));
+			ui.onCancel = () => close(false);
 			input.addEventListener("keydown", (e) => {
 				if (e.isComposing) return;
 				if (e.key === "Enter") {
 					e.preventDefault();
 					close(true);
-				}
-				if (e.key === "Escape") {
-					e.preventDefault();
-					close(false);
 				}
 			});
 			dialog.append(description, input, note, actions);
@@ -2072,11 +2234,12 @@ ime /IME;Input Method Editor/
 			});
 			const actions = document.createElement("div");
 			actions.className = "actions";
-			actions.append(button("登録・学習辞書をエクスポート", () => download("SKK-JISYO.userscript", dictionary.exportUser())), button("閉じる", () => {
+			ui.onCancel = () => {
 				ui.close();
 				original?.focus();
 				render();
-			}));
+			};
+			actions.append(button("登録・学習辞書をエクスポート", () => download("SKK-JISYO.userscript", dictionary.exportUser())), button("閉じる", ui.onCancel));
 			const help = document.createElement("p");
 			help.className = "note";
 			help.textContent = "Ctrl+Shift+Space: 有効／無効 · Ctrl+J: ひらがな · q: カタカナ · l: 英数 · L: 全角英数 · /: 略語変換。新しい辞書は次回読込時から他のタブにも反映されます。";
@@ -2107,7 +2270,7 @@ ime /IME;Input Method Editor/
 			}
 		}, true);
 		document.addEventListener("focusout", () => {
-			if (registering) return;
+			if (!ui.settings.hidden || registering) return;
 			settle();
 			editor = null;
 			render();
@@ -2121,7 +2284,7 @@ ime /IME;Input Method Editor/
 			if (target) reconcileInput(target, e.isTrusted);
 		}, true);
 		document.addEventListener("pointerdown", (e) => {
-			if (ui.settings.hidden && findEditor(e.composedPath()) === editor) {
+			if (ui.settings.hidden && editor && !e.composedPath().includes(ui.host)) {
 				settle();
 				if (editor) normalize(editor);
 				render();
@@ -2141,6 +2304,13 @@ ime /IME;Input Method Editor/
 		}, true);
 		document.addEventListener("keydown", (e) => {
 			if (!ui.settings.hidden || e.isComposing || e.keyCode === 229) return;
+			if ([
+				"Control",
+				"Shift",
+				"Alt",
+				"Meta",
+				"AltGraph"
+			].includes(e.key)) return;
 			const target = findEditor(e.composedPath());
 			if (!target) return;
 			if (target !== editor) {
@@ -2150,14 +2320,22 @@ ime /IME;Input Method Editor/
 			}
 			watchNative(target);
 			checkPending();
-			if (!pending && bookmark && !bookmark.valid() && !normalizing) {
-				engine.reset();
-				bookmark = null;
+			if (!pending && bookmark && !bookmark.valid() && !normalizing) interrupt();
+			const stale = interrupted;
+			interrupted = false;
+			if (stale && [
+				"Enter",
+				"Backspace",
+				"Delete"
+			].includes(e.key)) {
+				consume(e);
+				render();
+				return;
 			}
+			ui.clearMessage();
 			bookmark ??= new Bookmark(editor);
 			if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === "Space") {
-				e.preventDefault();
-				e.stopImmediatePropagation();
+				consume(e);
 				toggle();
 				return;
 			}
@@ -2166,55 +2344,40 @@ ime /IME;Input Method Editor/
 				"g",
 				"h"
 			].includes(e.key.toLowerCase()) ? "C-" + e.key.toLowerCase() : e.key;
+			if (pending && !engine.active && (key === "Backspace" || key === "C-h")) {
+				consume(e);
+				pending.queued.backspace();
+				render();
+				return;
+			}
+			if (pending && (movement.has(key) || key === "Tab" || (e.ctrlKey || e.metaKey) && !key.startsWith("C-") || !engine.active && (key === "Enter" || engine.mode === "ascii"))) {
+				consume(e);
+				ui.message("入力を反映中です。反映後にもう一度操作してください。");
+				render();
+				return;
+			}
 			if (e.altKey || e.metaKey || e.ctrlKey && !key.startsWith("C-")) {
-				if (engine.active || pending) {
-					if (e.key.toLowerCase() === "z") {
-						clearPending();
-						engine.reset();
-						bookmark = null;
-					} else settle();
-				}
+				if (engine.active && e.key.toLowerCase() === "z") {
+					consume(e);
+					engine.reset();
+					bookmark = null;
+				} else if (engine.active) settle();
 				render();
 				return;
 			}
 			const result = engine.handle(key);
-			if (pending && !result.handled && key === "Enter") {
-				e.preventDefault();
-				e.stopImmediatePropagation();
-				return;
-			}
+			if (result.invalidCandidate) ui.message("この番号の候補はありません。");
 			if (result.handled) {
-				e.preventDefault();
-				e.stopImmediatePropagation();
+				consume(e);
 				if (commit(result.committed)) {
-					if (result.committed) save();
 					if (result.registration) register(result.registration.key, result.registration.reading);
 				}
-			} else if (engine.active && [
-				"ArrowLeft",
-				"ArrowRight",
-				"ArrowUp",
-				"ArrowDown",
-				"Home",
-				"End",
-				"PageUp",
-				"PageDown",
-				"Tab",
-				"Delete"
-			].includes(e.key)) settle();
-			if (!result.handled && [
-				"ArrowLeft",
-				"ArrowRight",
-				"ArrowUp",
-				"ArrowDown",
-				"Home",
-				"End",
-				"PageUp",
-				"PageDown",
-				"Delete"
-			].includes(e.key)) {
-				bookmark = null;
-				normalize(target);
+			} else if (movement.has(e.key) || e.key === "Tab") {
+				if (engine.active) settle();
+				if (e.key !== "Tab") {
+					bookmark = null;
+					normalize(target);
+				}
 			}
 			render();
 		}, true);
@@ -2222,7 +2385,12 @@ ime /IME;Input Method Editor/
 		bookmark = editor ? new Bookmark(editor) : null;
 		render();
 		if (editor) watchNative(editor);
-		document.addEventListener("selectionchange", () => ui.renderInline(engine, editor));
+		document.addEventListener("selectionchange", () => {
+			if (!writing && !pending && !normalizing && ui.settings.hidden && engine.active && bookmark && !bookmark.valid() && !bookmark.awaitingSlackSelection()) {
+				interrupt();
+				render();
+			} else ui.renderInline(engine, editor);
+		});
 		window.addEventListener("resize", render);
 		document.addEventListener("scroll", render, true);
 	}

@@ -67,13 +67,17 @@ pending `n` after a stem can become `ん` before okuri, as in `ShinDa`.
 Use `n'` before a vowel or `y`: `kon'nichiha` → `こんにちは`.
 The rule `nn` consumes both letters as `ん`.
 During direct hiragana input, unfinished romaji such as `k` appears underlined
-at the caret. Typing `a` after `k` inserts `か` and removes the preview. The
-preview stays outside the editor model and the panel stays hidden. In katakana mode the panel shows unfinished romaji after a 120 ms pause. Conversion
-readings and candidates appear immediately in the compact floating panel (at
-most two rows, up to 320 px wide). Switching to another mode briefly shows a
-badge. Candidates scroll horizontally, and full text and annotations are
-available on hover. Settings remain in the manager menu. Moving the caret or
-leaving the field commits pending input.
+at the caret. Typing `a` after `k` inserts `か` and removes the preview. When
+text follows the caret, the preview moves above or below the line so the next
+character stays visible. The preview stays outside the editor model. In
+katakana mode the panel shows unfinished romaji after a 120 ms pause.
+Conversion readings and candidates appear immediately in the compact floating
+panel (at most two rows, up to 320 px wide). Switching modes or focusing
+another field with SKK enabled briefly shows a badge. Long readings scroll to
+the newest character. Use 1–5 to select a candidate on the current page.
+Candidates scroll horizontally, and full text and annotations are available on
+hover. Settings remain in the manager menu. Moving the caret with an arrow key
+or leaving the field normally commits pending input.
 
 ## Dictionaries
 
@@ -91,7 +95,7 @@ SKK-JISYO.L; personal registrations and learned candidates take priority over bo
   imported dictionary; SKK-JISYO.L and the starter fallback remain available.
 - Unknown words or Space past the last candidate open registration. Enter the
   kanji stem with your OS IME or paste; okuri is appended automatically.
-- Confirmed candidates are learned. Personal entries can be exported as SKK text.
+- Candidates are learned after the editor accepts the insertion. Personal entries can be exported as SKK text.
 - Dictionaries are stored locally by the userscript manager. Reload other tabs
   to pick up changes; simultaneous registration across tabs is not synchronized.
 - Dictionary Lisp expressions and okuri-specific candidate blocks are skipped.
@@ -136,8 +140,21 @@ been tested directly.
 Component adapters update the editor model and undo history. Custom keymaps,
 paste filters, collaboration, Monaco diff editors, and CodeMirror 5
 contenteditable mode are not covered. Closed Shadow DOM and editors requiring
-trusted native events are unsupported. Native undo for ordinary input elements
-is not guaranteed. The panel is anchored to the field rather than the caret.
+trusted native events are unsupported. Focused text fields use the browser's
+`insertText` editing command for undo and change events. SKK rejects a commit
+that would exceed `maxlength`. If a script moves focus before confirmation, the
+original field is updated with `setRangeText`, which may not preserve undo. The
+panel follows the caret when measurable and falls back to the field edge. In a
+modal, SKK places the panel inside the active top layer. Tab and Shift+Tab stay
+within the registration dialog and Escape cancels from any control.
+
+If the page moves the caret during conversion, SKK cancels the stale conversion
+and consumes a following Enter, Backspace or Delete to protect the draft.
+While Slate is applying an edit, Backspace edits the queued suffix. Retry
+navigation and submission after the edit appears. If focus leaves before
+confirmation, return to the same editor and click **未反映の入力をここに復元**
+to insert the unsent suffix at the current caret. Recovery is local to that
+editor element and lasts only while the page keeps it alive.
 
 Halfwidth katakana, numeric conversion, AZIK/custom kana tables, skkserv,
 dictionary completion, and recursive SKK registration are not implemented.

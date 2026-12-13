@@ -1,4 +1,6 @@
 import { Dictionary } from './dictionary.ts';
+import { Edits } from './edits.ts';
+import { exceedsLimit } from './editors/native/input.ts';
 import { Engine } from './engine.ts';
 import { Bookmark, findEditor, type Editor } from './editor.ts';
 import { starterDictionary } from './starter-dictionary.ts';
@@ -9,6 +11,23 @@ import type { PendingInsertion } from './editors/types.ts';
 
 const SOURCE_KEY = 'skk.dictionary.v1';
 const USER_KEY = 'skk.user.v1';
+
+const movement = new Set([
+  'ArrowLeft',
+  'ArrowRight',
+  'ArrowUp',
+  'ArrowDown',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+  'Delete',
+]);
+
+function consume(event: KeyboardEvent): void {
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
 
 async function main(): Promise<void> {
   const [source, user, resource] = await Promise.all([
@@ -30,10 +49,13 @@ async function main(): Promise<void> {
   let bookmark: Bookmark | null = null;
   let registering = false;
   let writing = false;
+  let interrupted = false;
+  const drafts = new WeakMap<Editor, string>();
   let pending: {
     editor: Editor;
     insertion: PendingInsertion;
-    queued: string;
+    sent: Edits;
+    queued: Edits;
     stop(): void;
   } | null = null;
   let normalizing = false;
@@ -56,12 +78,25 @@ async function main(): Promise<void> {
       });
   }
   function render(): void {
-    ui.render(engine, editor, (index) => {
-      engine.index = index;
-      commit(engine.finish());
-      save();
-      render();
-    });
+    const target = editor;
+    const draft = target && drafts.get(target);
+    ui.render(
+      engine,
+      editor,
+      (index) => {
+        engine.index = index;
+        commit(engine.finish());
+        render();
+      },
+      target && draft
+        ? () => {
+            if (target !== editor || pending || engine.active) return;
+            bookmark = new Bookmark(target);
+            if (commit(draft)) drafts.delete(target);
+            render();
+          }
+        : undefined,
+    );
   }
   function normalize(target: Editor): void {
     const component = componentFor(target);
@@ -81,13 +116,22 @@ async function main(): Promise<void> {
   }
   function checkPending(): void {
     const edit = pending;
-    if (!edit || editor !== edit.editor || !edit.insertion.applied()) return;
+    if (!edit || editor !== edit.editor) return;
+    const status = edit.insertion.status();
+    if (status === 'pending') return;
+    if (status === 'replaced') {
+      preserveQueue();
+      interrupt();
+      render();
+      return;
+    }
     clearPending();
+    accept(edit.sent);
     bookmark = new Bookmark(edit.editor);
-    if (!commit(edit.queued)) render();
-    else ui.renderInline(engine, editor);
+    if (edit.queued.text) insert(edit.queued);
+    render();
   }
-  function waitForInsertion(target: Editor, insertion: PendingInsertion): void {
+  function waitForInsertion(target: Editor, insertion: PendingInsertion, sent: Edits): void {
     const observer = new MutationObserver(checkPending);
     const checkSelection = (): void => queueMicrotask(checkPending);
     observer.observe(target, {
@@ -100,7 +144,7 @@ async function main(): Promise<void> {
     const timeout = window.setTimeout(() => {
       checkPending();
       if (pending?.insertion !== insertion) return;
-      clearPending();
+      preserveQueue();
       engine.reset();
       bookmark = editor ? new Bookmark(editor) : null;
       ui.message('変換結果の反映を確認できませんでした。');
@@ -109,7 +153,8 @@ async function main(): Promise<void> {
     pending = {
       editor: target,
       insertion,
-      queued: '',
+      sent,
+      queued: new Edits(),
       stop() {
         observer.disconnect();
         target.ownerDocument.removeEventListener('selectionchange', checkSelection);
@@ -118,20 +163,33 @@ async function main(): Promise<void> {
     };
     queueMicrotask(checkPending);
   }
+  function preserveQueue(): void {
+    if (!pending) return;
+    const text = pending.queued.text;
+    if (text) drafts.set(pending.editor, (drafts.get(pending.editor) ?? '') + text);
+    clearPending();
+  }
+  function interrupt(): void {
+    if (engine.active) {
+      interrupted = true;
+      ui.message('入力位置が変わったため変換を中断しました。');
+    }
+    engine.reset();
+    bookmark = null;
+  }
   function reconcileInput(target: Editor, trusted = false): void {
     if (writing || editor !== target) return;
     if (pending?.editor === target) {
-      if (!trusted || pending.insertion.applied()) {
+      if (!trusted || pending.insertion.status() === 'applied') {
         queueMicrotask(checkPending);
         return;
       }
-      clearPending();
+      preserveQueue();
     }
     // A delayed notification can describe an edit already included in the
     // post-commit bookmark. Cancel only when the document or caret changed.
     if (bookmark?.valid() || (!trusted && bookmark?.awaitingSlackSelection())) return;
-    engine.reset();
-    bookmark = null;
+    interrupt();
     normalize(target);
     render();
   }
@@ -147,11 +205,25 @@ async function main(): Promise<void> {
     context.addEventListener('textupdate', () => reconcileInput(target));
     context.addEventListener('compositionstart', (event) => startComposition(event, target));
   }
+  function accept(edits: Edits): void {
+    edits.accept((key, text) => dictionary.learn(key, text));
+    save();
+  }
   function commit(text: string): boolean {
     if (!text) return true;
-    if (pending && pending.editor === editor) {
-      pending.queued += text;
-      return true;
+    const edits = pending?.queued ?? new Edits();
+    edits.append(text, engine.takeLearning());
+    return !!pending || insert(edits);
+  }
+  function insert(edits: Edits): boolean {
+    const text = edits.text;
+    if (
+      (editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement) &&
+      !componentFor(editor) &&
+      exceedsLimit(editor, text)
+    ) {
+      ui.message('文字数制限を超えるため挿入できません。');
+      return false;
     }
     // Component paste handlers update their models immediately, but may rebuild
     // hidden inputs/selection on the next animation frame. During that own-edit
@@ -165,25 +237,24 @@ async function main(): Promise<void> {
       writing = false;
     }
     if (typeof inserted !== 'boolean' && editor) {
-      waitForInsertion(editor, inserted);
+      waitForInsertion(editor, inserted, edits);
       return true;
     }
     // A single key can finish a candidate and start the next syllable.
     // The editor may consume or reject the candidate; keep that next syllable.
     if (!inserted) ui.message('変換結果の挿入を確認できませんでした。');
     bookmark = editor ? new Bookmark(editor) : null;
-    if (inserted && editor) normalize(editor);
+    if (inserted) {
+      accept(edits);
+      if (editor) normalize(editor);
+    }
     return inserted === true;
   }
   function settle(): void {
     checkPending();
-    if (pending) {
-      if (pending.queued) ui.message('入力先が変わったため、未反映の入力を取り消しました。');
-      clearPending();
-    } else if (engine.active) {
-      commit(engine.finish());
-      save();
-    }
+    if (engine.active) commit(engine.finish());
+    if (pending) preserveQueue();
+    interrupted = false;
     engine.reset();
     bookmark = null;
     normalizing = false;
@@ -192,7 +263,6 @@ async function main(): Promise<void> {
   function toggle(): void {
     if (registering) return;
     commit(engine.setMode(engine.mode === 'ascii' ? 'hiragana' : 'ascii'));
-    save();
     render();
   }
   function button(label: string, fn: () => void): HTMLButtonElement {
@@ -232,7 +302,6 @@ async function main(): Promise<void> {
       registering = false;
       if (accept && restored) {
         commit(engine.register(input.value));
-        save();
       }
       render();
     };
@@ -240,15 +309,12 @@ async function main(): Promise<void> {
       button('登録', () => close(true)),
       button('取消', () => close(false)),
     );
+    ui.onCancel = () => close(false);
     input.addEventListener('keydown', (e) => {
       if (e.isComposing) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         close(true);
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        close(false);
       }
     });
     dialog.append(description, input, note, actions);
@@ -316,15 +382,16 @@ async function main(): Promise<void> {
     });
     const actions = document.createElement('div');
     actions.className = 'actions';
+    ui.onCancel = () => {
+      ui.close();
+      original?.focus();
+      render();
+    };
     actions.append(
       button('登録・学習辞書をエクスポート', () =>
         download('SKK-JISYO.userscript', dictionary.exportUser()),
       ),
-      button('閉じる', () => {
-        ui.close();
-        original?.focus();
-        render();
-      }),
+      button('閉じる', ui.onCancel),
     );
     const help = document.createElement('p');
     help.className = 'note';
@@ -367,7 +434,7 @@ async function main(): Promise<void> {
   document.addEventListener(
     'focusout',
     () => {
-      if (registering) return;
+      if (!ui.settings.hidden || registering) return;
       settle();
       editor = null;
       render();
@@ -394,7 +461,7 @@ async function main(): Promise<void> {
     'pointerdown',
     (e) => {
       // Resolve an active reading before the browser moves the caret.
-      if (ui.settings.hidden && findEditor(e.composedPath()) === editor) {
+      if (ui.settings.hidden && editor && !e.composedPath().includes(ui.host)) {
         settle();
         if (editor) normalize(editor);
         render();
@@ -428,6 +495,8 @@ async function main(): Promise<void> {
       // Use this key's native IME flags. A composition end can be missing or
       // retargeted, so a document-wide flag could leave ordinary keys bypassed.
       if (!ui.settings.hidden || e.isComposing || e.keyCode === 229) return;
+      // A real Ctrl+G starts with a separate Control keydown.
+      if (['Control', 'Shift', 'Alt', 'Meta', 'AltGraph'].includes(e.key)) return;
       const target = findEditor(e.composedPath());
       if (!target) return;
       if (target !== editor) {
@@ -438,13 +507,19 @@ async function main(): Promise<void> {
       watchNative(target);
       checkPending();
       if (!pending && bookmark && !bookmark.valid() && !normalizing) {
-        engine.reset();
-        bookmark = null;
+        interrupt();
       }
+      const stale = interrupted;
+      interrupted = false;
+      if (stale && ['Enter', 'Backspace', 'Delete'].includes(e.key)) {
+        consume(e);
+        render();
+        return;
+      }
+      ui.clearMessage();
       bookmark ??= new Bookmark(editor);
       if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === 'Space') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
+        consume(e);
         toggle();
         return;
       }
@@ -453,65 +528,47 @@ async function main(): Promise<void> {
         control && ['j', 'g', 'h'].includes(e.key.toLowerCase())
           ? 'C-' + e.key.toLowerCase()
           : e.key;
+      if (pending && !engine.active && (key === 'Backspace' || key === 'C-h')) {
+        consume(e);
+        pending.queued.backspace();
+        render();
+        return;
+      }
+      // Never move focus or edit the old model before Slate confirms the paste.
+      if (
+        pending &&
+        (movement.has(key) ||
+          key === 'Tab' ||
+          ((e.ctrlKey || e.metaKey) && !key.startsWith('C-')) ||
+          (!engine.active && (key === 'Enter' || engine.mode === 'ascii')))
+      ) {
+        consume(e);
+        ui.message('入力を反映中です。反映後にもう一度操作してください。');
+        render();
+        return;
+      }
       if (e.altKey || e.metaKey || (e.ctrlKey && !key.startsWith('C-'))) {
-        if (engine.active || pending) {
-          if (e.key.toLowerCase() === 'z') {
-            clearPending();
-            engine.reset();
-            bookmark = null;
-          } else settle();
-        }
+        if (engine.active && e.key.toLowerCase() === 'z') {
+          consume(e);
+          engine.reset();
+          bookmark = null;
+        } else if (engine.active) settle();
         render();
         return;
       }
       const result = engine.handle(key);
-      // A chat composer can send on Enter. Keep it from sending a partial
-      // draft while the editor has accepted text but has not rendered it.
-      if (pending && !result.handled && key === 'Enter') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        return;
-      }
+      if (result.invalidCandidate) ui.message('この番号の候補はありません。');
       if (result.handled) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
+        consume(e);
         if (commit(result.committed)) {
-          if (result.committed) save();
           if (result.registration) register(result.registration.key, result.registration.reading);
         }
-      } else if (
-        engine.active &&
-        [
-          'ArrowLeft',
-          'ArrowRight',
-          'ArrowUp',
-          'ArrowDown',
-          'Home',
-          'End',
-          'PageUp',
-          'PageDown',
-          'Tab',
-          'Delete',
-        ].includes(e.key)
-      ) {
-        settle();
-      }
-      if (
-        !result.handled &&
-        [
-          'ArrowLeft',
-          'ArrowRight',
-          'ArrowUp',
-          'ArrowDown',
-          'Home',
-          'End',
-          'PageUp',
-          'PageDown',
-          'Delete',
-        ].includes(e.key)
-      ) {
-        bookmark = null;
-        normalize(target);
+      } else if (movement.has(e.key) || e.key === 'Tab') {
+        if (engine.active) settle();
+        if (e.key !== 'Tab') {
+          bookmark = null;
+          normalize(target);
+        }
       }
       render();
     },
@@ -522,7 +579,21 @@ async function main(): Promise<void> {
   bookmark = editor ? new Bookmark(editor) : null;
   render();
   if (editor) watchNative(editor);
-  document.addEventListener('selectionchange', () => ui.renderInline(engine, editor));
+  document.addEventListener('selectionchange', () => {
+    if (
+      !writing &&
+      !pending &&
+      !normalizing &&
+      ui.settings.hidden &&
+      engine.active &&
+      bookmark &&
+      !bookmark.valid() &&
+      !bookmark.awaitingSlackSelection()
+    ) {
+      interrupt();
+      render();
+    } else ui.renderInline(engine, editor);
+  });
   window.addEventListener('resize', render);
   document.addEventListener('scroll', render, true);
 }

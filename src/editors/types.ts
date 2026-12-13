@@ -9,7 +9,7 @@ export type ComponentKind =
   | 'slack'
   | 'slate';
 export interface PendingInsertion {
-  applied(): boolean;
+  status(): 'pending' | 'applied' | 'replaced';
 }
 export interface EditorAdapter {
   readonly kind: ComponentKind;

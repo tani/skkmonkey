@@ -86,7 +86,7 @@ function richCaret(editor: HTMLElement): { rect: DOMRect; surface: HTMLElement }
   };
 }
 
-function topLayerContainer(editor: HTMLElement): HTMLElement | null {
+export function topLayerContainer(editor: HTMLElement): HTMLElement | null {
   const selector =
     typeof editor.showPopover === 'function' ? 'dialog:modal, :popover-open' : 'dialog:modal';
   let element: Element | null = editor;
@@ -101,8 +101,6 @@ function topLayerContainer(editor: HTMLElement): HTMLElement | null {
 
 export class InlinePreedit {
   readonly element = document.createElement('span');
-  private readonly portal = document.createElement('span');
-  private readonly portalRoot = this.portal.attachShadow({ mode: 'closed' });
   private readonly sizeObserver = new ResizeObserver(() => this.render(this.editor, this.text));
   private observedRoot: HTMLElement | null = null;
   private readonly mirror = document.createElement('div');
@@ -116,13 +114,10 @@ export class InlinePreedit {
   private editor: HTMLElement | null = null;
   private text = '';
 
-  constructor(private readonly root: ShadowRoot) {
+  constructor(root: ShadowRoot) {
     this.element.className = 'inline-preedit';
     this.element.style.cssText =
       'position:fixed;white-space:pre;pointer-events:none;text-decoration:underline;text-underline-offset:0.15em;background:Canvas';
-    this.portal.style.cssText =
-      'all:initial;position:fixed;inset:0;width:auto;height:auto;margin:0;padding:0;border:0;background:transparent;pointer-events:none;z-index:2147483647';
-    if (typeof this.portal.showPopover === 'function') this.portal.popover = 'manual';
     this.element.hidden = true;
     this.element.setAttribute('aria-hidden', 'true');
     this.fieldPlaceholderStyle.textContent =
@@ -205,25 +200,8 @@ export class InlinePreedit {
     if (root) this.sizeObserver.observe(root);
   }
 
-  private mount(container: HTMLElement | null): void {
-    if (!container) {
-      if (this.element.parentNode === this.portalRoot) {
-        this.root.append(this.element);
-        this.portal.remove();
-      }
-      return;
-    }
-    if (this.portal.parentElement === container) return;
-    // The preview must be a descendant of a modal to escape inertness.
-    // A manual popover also keeps viewport coordinates through transforms.
-    container.append(this.portal);
-    this.portalRoot.append(this.element);
-    if (typeof this.portal.showPopover === 'function') this.portal.showPopover();
-  }
-
   private hide(): void {
     this.element.hidden = true;
-    this.mount(null);
     this.updateFieldPlaceholder(null);
     if (this.slackPlaceholder) this.slackPlaceholder.disabled = true;
   }
@@ -254,19 +232,10 @@ export class InlinePreedit {
     this.slackPlaceholder.disabled = false;
   }
 
-  private position(): void {
-    const editor = this.editor;
-    if (!editor?.isConnected) {
-      this.watchSlack(null);
-      this.watchSize(null);
-      this.hide();
-      return;
-    }
+  measure(editor: HTMLElement) {
     const component = componentFor(editor);
     const root = component?.root ?? editor;
-    this.watchSize(root);
     const slack = component?.kind === 'slack' && root.matches('.ql-editor');
-    this.watchSlack(slack ? root : null);
     const cursorSelector =
       component?.kind === 'monaco'
         ? '.cursors-layer .cursor'
@@ -281,8 +250,7 @@ export class InlinePreedit {
     const field = editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement;
     const rich = !field && !componentCaret ? richCaret(editor) : null;
     if (!field && !componentCaret && !rich) {
-      this.hide();
-      return;
+      return null;
     }
     const surface = componentCaret
       ? (root.querySelector<HTMLElement>('.view-lines, .CodeMirror-code, .cm-content') ?? root)
@@ -300,13 +268,31 @@ export class InlinePreedit {
       caret.bottom <= bounds.top ||
       caret.top >= bounds.bottom
     ) {
+      return null;
+    }
+    return { caret, bounds, style, slack, root, surface };
+  }
+
+  private position(): void {
+    const editor = this.editor;
+    if (!editor?.isConnected) {
+      this.watchSlack(null);
+      this.watchSize(null);
       this.hide();
       return;
     }
+    const position = this.measure(editor);
+    this.watchSize(componentFor(editor)?.root ?? editor);
+    if (!position) {
+      this.hide();
+      return;
+    }
+    const { caret, bounds, style, slack, root, surface } = position;
+    this.watchSlack(slack ? root : null);
     if (slack) this.hideSlackPlaceholder();
     else if (this.slackPlaceholder) this.slackPlaceholder.disabled = true;
+    const field = editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement;
     this.updateFieldPlaceholder(field && editor.matches(':placeholder-shown') ? editor : null);
-    this.mount(topLayerContainer(editor));
     const preview = this.element;
     copyStyle(preview, style, textStyle);
     preview.style.color = style.color;
@@ -318,6 +304,16 @@ export class InlinePreedit {
     const width = preview.offsetWidth;
     const left = caret.left - (style.direction === 'rtl' ? width : 0);
     preview.style.left = Math.max(bounds.left, Math.min(left, bounds.right - width)) + 'px';
-    preview.style.top = Math.max(bounds.top, caret.top) + 'px';
+    // Keep the next glyph visible while editing in the middle of a line.
+    const selection = selectionFor(editor);
+    const following =
+      editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement
+        ? editor.value[editor.selectionEnd ?? 0]
+        : selection?.focusNode instanceof Text && selection.focusNode.data[selection.focusOffset];
+    const lift = following && following !== '\n';
+    const top = caret.top - caret.height - 2;
+    preview.style.top =
+      (lift ? (top >= 0 ? top : caret.bottom + 2) : Math.max(bounds.top, caret.top)) + 'px';
+    preview.style.boxShadow = lift ? '0 1px 4px #0003' : '';
   }
 }

@@ -184,7 +184,9 @@ export class Bookmark {
       inputType: 'insertText',
       data: text,
     });
-    if (!editor.dispatchEvent(before) || !this.valid()) return false;
+    const focused = editor.matches(':focus');
+    if (!editor.dispatchEvent(before) || !this.valid() || (focused && !editor.matches(':focus')))
+      return false;
     if (editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement)
       return insertInput(editor, text);
     const range = currentRange(editor);
