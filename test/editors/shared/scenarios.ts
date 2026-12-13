@@ -259,6 +259,11 @@ export async function runScenarios(page: Page, name: string, errors: string[]) {
       window.fixture.slate!.release!();
     });
     await expectModel('slate', '原稿反映');
+    // ReactEditor.focus resolves the model offset against the rendered text.
+    // The model can advance a render ahead of the DOM while blurred.
+    await page.waitForFunction(
+      () => document.querySelector('[data-slate-editor="true"]')?.textContent === '原稿反映',
+    );
     await page.evaluate(() => window.fixture.slate!.focus());
     // Restore at the user's caret. Some versions refocus at the start.
     await page.keyboard.press('Control+End');
