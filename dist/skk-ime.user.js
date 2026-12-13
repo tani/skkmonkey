@@ -1039,9 +1039,14 @@ misrepresented as being the original software.
 		});
 		root.dispatchEvent(event);
 		if (!event.defaultPrevented) return false;
-		return { applied() {
+		let sawExpected = false;
+		return { status() {
+			if (!root.isConnected) return "replaced";
+			const actual = draftText(contents(root).cloneContents());
+			if (actual !== expected) return actual === before && !sawExpected ? "pending" : "replaced";
+			sawExpected = true;
 			const current = currentRange(root);
-			return root.isConnected && current?.collapsed === true && draftText(contents(root).cloneContents()) === expected && offsetAt(root, current.startContainer, current.startOffset) === start + text.length;
+			return current?.collapsed && offsetAt(root, current.startContainer, current.startOffset) === start + text.length ? "applied" : "pending";
 		} };
 	}
 	var adapter$1 = {
@@ -1982,7 +1987,15 @@ ime /IME;Input Method Editor/
 		}
 		function checkPending() {
 			const edit = pending;
-			if (!edit || editor !== edit.editor || !edit.insertion.applied()) return;
+			if (!edit || editor !== edit.editor) return;
+			const status = edit.insertion.status();
+			if (status === "pending") return;
+			if (status === "replaced") {
+				preserveQueue();
+				interrupt();
+				render();
+				return;
+			}
 			clearPending();
 			accept(edit.sent);
 			bookmark = new Bookmark(edit.editor);
@@ -2038,7 +2051,7 @@ ime /IME;Input Method Editor/
 		function reconcileInput(target, trusted = false) {
 			if (writing || editor !== target) return;
 			if (pending?.editor === target) {
-				if (!trusted || pending.insertion.applied()) {
+				if (!trusted || pending.insertion.status() === "applied") {
 					queueMicrotask(checkPending);
 					return;
 				}

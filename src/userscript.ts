@@ -116,7 +116,15 @@ async function main(): Promise<void> {
   }
   function checkPending(): void {
     const edit = pending;
-    if (!edit || editor !== edit.editor || !edit.insertion.applied()) return;
+    if (!edit || editor !== edit.editor) return;
+    const status = edit.insertion.status();
+    if (status === 'pending') return;
+    if (status === 'replaced') {
+      preserveQueue();
+      interrupt();
+      render();
+      return;
+    }
     clearPending();
     accept(edit.sent);
     bookmark = new Bookmark(edit.editor);
@@ -172,7 +180,7 @@ async function main(): Promise<void> {
   function reconcileInput(target: Editor, trusted = false): void {
     if (writing || editor !== target) return;
     if (pending?.editor === target) {
-      if (!trusted || pending.insertion.applied()) {
+      if (!trusted || pending.insertion.status() === 'applied') {
         queueMicrotask(checkPending);
         return;
       }

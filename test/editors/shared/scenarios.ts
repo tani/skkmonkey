@@ -201,6 +201,23 @@ export async function runScenarios(page: Page, name: string, errors: string[]) {
     );
   }
   if (names.includes('slate')) {
+    // React can replace the draft before SKK observes the pasted selection.
+    // The next word must use the new draft's position, not the old paste.
+    await reset('slate');
+    await page.evaluate(() => window.fixture.slate!.deferNext!());
+    await page.keyboard.type('Nihon ');
+    await page.getByRole('button', { name: /^1\. 日本$/ }).click();
+    await page.evaluate(() => {
+      window.fixture.slate!.release!();
+      window.fixture.slate!.set('prefix:');
+      window.fixture.slate!.focus();
+    });
+    await page.waitForFunction(() => document.getSelection()?.focusOffset === 7);
+    await page.keyboard.type('/new-draft ');
+    await page.getByRole('textbox', { name: '登録する単語' }).fill('登録');
+    await page.getByRole('button', { name: '登録', exact: true }).click();
+    await expectModel('slate', 'prefix:登録');
+
     for (const delayed of [false, true]) {
       await reset('slate');
       if (delayed) await page.evaluate(() => window.fixture.slate!.deferNext!());
@@ -234,6 +251,19 @@ export async function runScenarios(page: Page, name: string, errors: string[]) {
         ['Backspace', 'Control+h'].includes(key) ? '原稿反映され' : '原稿反映されず',
       );
     }
+    await reset('slate', '原稿');
+    await page.evaluate(() => window.fixture.slate!.deferNext!());
+    await page.keyboard.type('Hannei sarezu');
+    await page.evaluate(() => {
+      (document.activeElement as HTMLElement).blur();
+      window.fixture.slate!.release!();
+    });
+    await expectModel('slate', '原稿反映');
+    await page.evaluate(() => window.fixture.slate!.focus());
+    const restore = page.getByRole('button', { name: '未反映の入力をここに復元' });
+    await restore.click();
+    await expectModel('slate', '原稿反映されず');
+    assert.equal(await restore.isVisible(), false);
     console.log(`${name}/slate: implicit confirmation, delayed deletion and navigation passed`);
   }
   // Rich-text marks are preserved in the model, not merely in rendered DOM.
