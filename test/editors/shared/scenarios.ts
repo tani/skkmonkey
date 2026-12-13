@@ -260,6 +260,9 @@ export async function runScenarios(page: Page, name: string, errors: string[]) {
     });
     await expectModel('slate', '原稿反映');
     await page.evaluate(() => window.fixture.slate!.focus());
+    // Restore at the user's caret. Some versions refocus at the start.
+    await page.keyboard.press('Control+End');
+    await page.waitForFunction(() => document.getSelection()?.focusOffset === 4);
     const restore = page.getByRole('button', { name: '未反映の入力をここに復元' });
     await restore.click();
     await expectModel('slate', '原稿反映されず');
