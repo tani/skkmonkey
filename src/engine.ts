@@ -6,7 +6,13 @@ import { okuriLetter } from './okuri.ts';
 
 export type Mode = 'ascii' | 'hiragana' | 'katakana' | 'fullwidth';
 export type Phase = 'direct' | 'reading' | 'okuri' | 'candidate';
+export interface Learning {
+  key: string;
+  text: string;
+}
+
 export interface Result {
+  invalidCandidate?: boolean;
   handled: boolean;
   committed: string;
   registration?: { key: string; reading: string };
@@ -24,6 +30,16 @@ export class Engine {
   candidates: Candidate[] = [];
   index = 0;
   private output = '';
+  private learning?: Learning;
+  private invalidCandidate = false;
+
+  // The browser can reject a commit or acknowledge it asynchronously.
+  takeLearning(): Learning | undefined {
+    const entry = this.learning;
+    this.learning = undefined;
+    return entry;
+  }
+
   private request: Result['registration'];
   readonly dictionary: Dictionary;
   constructor(dictionary: Dictionary) {
@@ -70,7 +86,7 @@ export class Engine {
     let text: string;
     if (this.phase === 'candidate') {
       const candidate = this.candidates[this.index]!;
-      this.dictionary.learn(this.key, candidate.text);
+      this.learning = { key: this.key, text: candidate.text };
       text = candidate.text + this.display(this.okuri);
     } else text = this.display(this.reading + this.okuri + tail);
     this.reset();
@@ -78,7 +94,7 @@ export class Engine {
   }
   register(text: string): string {
     if (!text || /[\r\n/;]/.test(text)) return '';
-    this.dictionary.learn(this.key, text);
+    this.learning = { key: this.key, text };
     const result = text + this.display(this.okuri);
     this.reset();
     return result;
@@ -103,9 +119,11 @@ export class Engine {
   handle(key: string): Result {
     this.output = '';
     this.request = undefined;
+    this.invalidCandidate = false;
     const handled = this.process(key);
     return {
       handled,
+      ...(this.invalidCandidate ? { invalidCandidate: true } : {}),
       committed: this.output,
       ...(this.request ? { registration: this.request } : {}),
     };
@@ -147,7 +165,10 @@ export class Engine {
       if (/^[1-5]$/.test(key)) {
         const pageStart = Math.floor(this.index / 5) * 5;
         const selected = pageStart + Number(key) - 1;
-        if (selected >= this.candidates.length) return true;
+        if (selected >= this.candidates.length) {
+          this.invalidCandidate = true;
+          return true;
+        }
         this.index = selected;
         this.output += this.finish();
         return true;

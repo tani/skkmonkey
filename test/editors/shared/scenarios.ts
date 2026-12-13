@@ -103,6 +103,16 @@ export async function runScenarios(page: Page, name: string, errors: string[]) {
     await page.keyboard.type('kana');
     await expectModel(id, 'ABCかな');
     await reset(id);
+    await page.keyboard.type('Nihon ');
+    await page.keyboard.down('Control');
+    assert.equal(await model(id), '', id);
+    await page.keyboard.press('g');
+    await page.keyboard.up('Control');
+    assert.equal(await page.locator('.preedit').textContent(), '▽にほん', id);
+    await page.keyboard.press('Control+h');
+    assert.equal(await page.locator('.preedit').textContent(), '▽にほ', id);
+    await page.keyboard.press('Control+g');
+    assert.equal(await model(id), '', id);
     await page.keyboard.type('Kanji');
     assert.equal(await model(id), '');
     await page.keyboard.press('Space');
@@ -208,7 +218,23 @@ export async function runScenarios(page: Page, name: string, errors: string[]) {
       await expectModel('slate', '反映されず');
       assert.equal(await page.evaluate(() => window.fixture.slate!.cursor()), 5);
     }
-    console.log(`${name}/slate: implicit candidate confirmation and delayed insertion passed`);
+    for (const key of ['Backspace', 'Control+h', 'Tab', 'Delete', 'ArrowLeft', 'Enter']) {
+      await reset('slate', '原稿');
+      await page.evaluate(() => window.fixture.slate!.deferNext!());
+      await page.keyboard.type('Hannei sarezu');
+      await page.keyboard.press(key);
+      assert.equal(await model('slate'), '原稿', key);
+      assert.ok(
+        await page.evaluate(() => document.activeElement?.closest('[data-slate-editor]')),
+        key,
+      );
+      await page.evaluate(() => window.fixture.slate!.release!());
+      await expectModel(
+        'slate',
+        ['Backspace', 'Control+h'].includes(key) ? '原稿反映され' : '原稿反映されず',
+      );
+    }
+    console.log(`${name}/slate: implicit confirmation, delayed deletion and navigation passed`);
   }
   // Rich-text marks are preserved in the model, not merely in rendered DOM.
   if (names.includes('pm')) {

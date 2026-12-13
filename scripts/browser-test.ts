@@ -1,3 +1,4 @@
+import { checkUX } from '../test/ux.browser.ts';
 import assert from 'node:assert/strict';
 import { checkGitHubSearch, githubSearchFixture } from '../test/github-search.browser.ts';
 import { checkInlinePreedit } from '../test/inline-preedit.browser.ts';
@@ -133,13 +134,17 @@ try {
         return page.evaluate(() => window.__skkUI.textContent ?? '');
       }
       await load();
+      await checkUX(page);
+      console.log(`${name}: UX regressions passed`);
+      await page.evaluate(() => localStorage.clear());
+      await load();
       console.log(`${name}: loaded`);
       const panel = page.locator('.panel');
       const inline = page.locator('.inline-preedit');
       await page.locator('#text').focus();
       await panel.waitFor({ state: 'hidden' });
       await page.keyboard.press('Control+j');
-      assert.equal(await panel.isVisible(), false);
+      assert.equal(await panel.innerText(), 'SKK あ');
       await typeKeys('q');
       await panel.waitFor({ state: 'visible' });
       await panel.waitFor({ state: 'hidden' });
@@ -148,7 +153,7 @@ try {
       await page.keyboard.press('Escape');
       await panel.waitFor({ state: 'hidden' });
       await typeKeys('q');
-      assert.equal(await panel.isVisible(), false);
+      assert.equal(await panel.innerText(), 'SKK あ');
       await typeKeys('k');
       await inline.waitFor({ state: 'visible' });
       assert.equal(await inline.textContent(), 'k');
@@ -343,7 +348,7 @@ try {
       await page.keyboard.press('Escape');
       await panel.waitFor({ state: 'hidden' });
       console.log(
-        `${name}: hidden direct hiragana, katakana badge and preedit, compact candidates, blur, confirmation and cancellation passed`,
+        `${name}: mode notices, inline hiragana, katakana badge and preedit, compact candidates, blur, confirmation and cancellation passed`,
       );
       await reset();
       await typeKeys('Jisho ');
@@ -531,9 +536,19 @@ try {
         assert.deepEqual(await page.evaluate(() => window.slateWrites), ['反映']);
         if (abandon) {
           await page.locator('#input').focus();
+          const restore = page.getByRole('button', { name: '未反映の入力をここに復元' });
+          assert.equal(await restore.isVisible(), false);
+          // Moving a DOM selection back into Slate can also focus it in Chromium.
           await page.evaluate(() => window.moveSlateCaret());
           await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
           assert.equal(await page.locator('#slate').textContent(), '反映');
+          await page.locator('#slate').focus();
+          await page.evaluate(() => window.moveSlateCaret());
+          await restore.click();
+          await page.waitForFunction(
+            () => document.querySelector('#slate')!.textContent === '反映されず',
+          );
+          assert.equal(await restore.isVisible(), false);
         } else {
           await page.evaluate(() => window.moveSlateCaret());
           await page.waitForFunction(
