@@ -1,7 +1,9 @@
 import { Dictionary } from './dictionary.ts';
 import { Edits } from './edits.ts';
 import { exceedsLimit } from './editors/native/input.ts';
-import { Engine } from './engine.ts';
+import { consume, skkKey } from './keys.ts';
+import { openRegistration } from './registration.ts';
+import { Engine, type Learning } from './engine.ts';
 import { Bookmark, findEditor, type Editor } from './editor.ts';
 import { starterDictionary } from './starter-dictionary.ts';
 import { UI } from './ui.ts';
@@ -23,11 +25,6 @@ const movement = new Set([
   'PageDown',
   'Delete',
 ]);
-
-function consume(event: KeyboardEvent): void {
-  event.preventDefault();
-  event.stopImmediatePropagation();
-}
 
 async function main(): Promise<void> {
   const [source, user, resource] = await Promise.all([
@@ -78,6 +75,7 @@ async function main(): Promise<void> {
       });
   }
   function render(): void {
+    if (registering) return;
     const target = editor;
     const draft = target && drafts.get(target);
     ui.render(
@@ -209,10 +207,10 @@ async function main(): Promise<void> {
     edits.accept((key, text) => dictionary.learn(key, text));
     save();
   }
-  function commit(text: string): boolean {
+  function commit(text: string, nested?: Learning[]): boolean {
     if (!text) return true;
     const edits = pending?.queued ?? new Edits();
-    edits.append(text, engine.takeLearning());
+    edits.append(text, engine.takeLearning(), nested);
     return !!pending || insert(edits);
   }
   function insert(edits: Edits): boolean {
@@ -272,26 +270,15 @@ async function main(): Promise<void> {
     return element;
   }
   function register(key: string, reading: string): void {
+    if (pending) {
+      ui.message('入力の反映後にもう一度変換してください。');
+      return;
+    }
     registering = true;
     const original = editor;
     const originalBookmark = bookmark;
-    const dialog = ui.dialog(`単語登録: ${key}`);
-    const description = document.createElement('p');
-    description.textContent = `${reading} の漢字部分を入力してください。送り仮名は自動で付加します。OS の IME または貼り付けを使用できます。`;
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.autocomplete = 'off';
-    input.setAttribute('aria-label', '登録する単語');
-    const note = document.createElement('p');
-    note.className = 'note';
-    const actions = document.createElement('div');
-    actions.className = 'actions';
-    const close = (accept: boolean): void => {
-      if (accept && (!input.value || /[\r\n/;]/.test(input.value) || input.value.length > 1000)) {
-        note.textContent = '空文字、改行、/、; は登録できません。';
-        return;
-      }
-      ui.close();
+    openRegistration(ui, dictionary, { key, reading }, (word, nested) => {
+      ui.close(original);
       const restored = originalBookmark?.restoreFocus() ?? false;
       if (restored && original) bookmark = new Bookmark(original);
       else {
@@ -300,25 +287,9 @@ async function main(): Promise<void> {
         ui.message('登録中に入力位置が変わったため変換を取り消しました。');
       }
       registering = false;
-      if (accept && restored) {
-        commit(engine.register(input.value));
-      }
+      if (word && restored) commit(engine.register(word), nested);
       render();
-    };
-    actions.append(
-      button('登録', () => close(true)),
-      button('取消', () => close(false)),
-    );
-    ui.onCancel = () => close(false);
-    input.addEventListener('keydown', (e) => {
-      if (e.isComposing) return;
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        close(true);
-      }
     });
-    dialog.append(description, input, note, actions);
-    input.focus();
   }
   function download(name: string, text: string): void {
     const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
@@ -329,6 +300,7 @@ async function main(): Promise<void> {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   function settings(): void {
+    if (!ui.settings.hidden) return;
     settle();
     const original = editor;
     const dialog = ui.dialog('SKK 辞書設定');
@@ -494,9 +466,9 @@ async function main(): Promise<void> {
     (e) => {
       // Use this key's native IME flags. A composition end can be missing or
       // retargeted, so a document-wide flag could leave ordinary keys bypassed.
-      if (!ui.settings.hidden || e.isComposing || e.keyCode === 229) return;
-      // A real Ctrl+G starts with a separate Control keydown.
-      if (['Control', 'Shift', 'Alt', 'Meta', 'AltGraph'].includes(e.key)) return;
+      if (!ui.settings.hidden) return;
+      const key = skkKey(e);
+      if (key === null) return;
       const target = findEditor(e.composedPath());
       if (!target) return;
       if (target !== editor) {
@@ -518,16 +490,11 @@ async function main(): Promise<void> {
       }
       ui.clearMessage();
       bookmark ??= new Bookmark(editor);
-      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === 'Space') {
+      if (key === 'toggle') {
         consume(e);
         toggle();
         return;
       }
-      const control = e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
-      const key =
-        control && ['j', 'g', 'h'].includes(e.key.toLowerCase())
-          ? 'C-' + e.key.toLowerCase()
-          : e.key;
       if (pending && !engine.active && (key === 'Backspace' || key === 'C-h')) {
         consume(e);
         pending.queued.backspace();
@@ -539,7 +506,7 @@ async function main(): Promise<void> {
         pending &&
         (movement.has(key) ||
           key === 'Tab' ||
-          ((e.ctrlKey || e.metaKey) && !key.startsWith('C-')) ||
+          ((e.ctrlKey || e.metaKey) && key === 'shortcut') ||
           (!engine.active && (key === 'Enter' || engine.mode === 'ascii')))
       ) {
         consume(e);
@@ -547,7 +514,7 @@ async function main(): Promise<void> {
         render();
         return;
       }
-      if (e.altKey || e.metaKey || (e.ctrlKey && !key.startsWith('C-'))) {
+      if (key === 'shortcut') {
         if (engine.active && e.key.toLowerCase() === 'z') {
           consume(e);
           engine.reset();

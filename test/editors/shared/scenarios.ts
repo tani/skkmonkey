@@ -171,9 +171,14 @@ export async function runScenarios(page: Page, name: string, errors: string[]) {
     await expectModel(id, '日本');
     await reset(id, 'prefix:');
     await page.keyboard.type('/fixture-' + id + ' ');
-    await page.getByRole('textbox', { name: '登録する単語' }).fill('登録');
-    await page.getByRole('button', { name: '登録', exact: true }).click();
-    await expectModel(id, 'prefix:登録');
+    const word = page.getByRole('textbox', { name: '登録する単語' });
+    await word.waitFor();
+    await page.keyboard.type('Nihon ');
+    await page.keyboard.press('Enter');
+    assert.equal(await word.inputValue(), '日本', id);
+    assert.equal(await model(id), 'prefix:', id);
+    await page.keyboard.press('Enter');
+    await expectModel(id, 'prefix:日本');
     await reset(id);
     await page.keyboard.type('kana');
     await page.keyboard.press('ArrowLeft');

@@ -23,7 +23,7 @@ export class UI {
   private directPending = '';
   private showDirectPreedit = false;
   private refresh = (): void => {};
-  constructor(onToggle: () => void) {
+  constructor(private readonly onToggle: () => void) {
     this.host.style.cssText =
       'all:initial;font:14px/1.5 system-ui,sans-serif;color:#182331;color-scheme:light;position:fixed;inset:0;margin:0;border:0;padding:0;width:auto;height:auto;background:transparent;pointer-events:none;z-index:2147483647';
     this.root = this.host.attachShadow({ mode: 'closed' });
@@ -47,6 +47,8 @@ export class UI {
       .dialog{background:white;border-radius:10px;padding:24px;width:min(590px,95vw);max-height:90vh;overflow:auto}
       h2{margin:0 0 12px;font-size:20px}p{margin:10px 0}label{display:block;margin:12px 0}
       input[type=text]{width:100%;padding:8px;border:1px solid #9caec1;border-radius:5px}
+      .registration{min-height:64px;margin-top:8px}
+      .registration .panel{position:static;max-width:100%;box-shadow:none;border:0;padding:4px 0}
       .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}[hidden]{display:none!important}
     `;
     this.root.append(style);
@@ -55,16 +57,13 @@ export class UI {
     this.panel.className = 'panel';
     this.panel.hidden = true;
     this.panel.addEventListener('pointerdown', (e) => e.preventDefault());
-    this.panel.addEventListener('click', (e) => {
-      if ((e.target as HTMLElement).closest('[data-toggle]')) onToggle();
-    });
     this.settings = document.createElement('dialog');
     this.settings.addEventListener('cancel', (e) => {
       e.preventDefault();
       this.onCancel();
     });
     this.settings.addEventListener('keydown', (e) => {
-      if (e.isComposing) return;
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -72,7 +71,7 @@ export class UI {
       }
       if (e.key !== 'Tab') return;
       const focusable = Array.from(
-        this.settings.querySelectorAll<HTMLElement>('input, select, button'),
+        this.settings.querySelectorAll<HTMLElement>('input, select, .actions button'),
       );
       const index = focusable.findIndex((item) => item === this.root.activeElement);
       const next = index + (e.shiftKey ? -1 : 1);
@@ -119,8 +118,10 @@ export class UI {
     editor: Editor | null,
     choose: (index: number) => void,
     recover?: () => void,
+    toggle = this.onToggle,
   ): void {
-    this.refresh = () => this.render(engine, editor, choose, recover);
+    this.refresh = () => this.render(engine, editor, choose, recover, toggle);
+    const registering = this.settings.contains(this.panel);
     if (this.settings.hidden) this.mount(editor);
     const focused = editor !== this.lastEditor;
     if (focused) this.clearMessage();
@@ -137,9 +138,9 @@ export class UI {
     this.renderInline(engine, editor);
     const direct = engine.phase === 'direct';
     if (engine.active) this.modeNotice = false;
-    const canShow = !!editor && this.settings.hidden;
+    const canShow = !!editor && (this.settings.hidden || registering);
     const directPending =
-      canShow && direct && engine.mode !== 'hiragana' ? engine.romaji.pending : '';
+      canShow && !registering && direct && engine.mode !== 'hiragana' ? engine.romaji.pending : '';
     if (directPending !== this.directPending) {
       this.directPending = directPending;
       clearTimeout(this.directTimer);
@@ -152,15 +153,17 @@ export class UI {
         }, directPreeditDelay);
       }
     }
-    const preeditText = direct && !this.showDirectPreedit ? '' : engine.preedit;
-    const hidden = !canShow || !(preeditText || this.modeNotice || this.status || recover);
+    const preeditText = direct && !registering && !this.showDirectPreedit ? '' : engine.preedit;
+    const hidden =
+      !canShow || !(registering || preeditText || this.modeNotice || this.status || recover);
     if (this.panel.hidden !== hidden) this.panel.hidden = hidden;
     if (!editor || hidden) return;
     this.panel.replaceChildren();
     const head = document.createElement('div');
     head.className = 'head';
     const badge = document.createElement('button');
-    badge.dataset.toggle = '';
+    badge.addEventListener('click', toggle);
+    if (registering) badge.tabIndex = -1;
     badge.textContent = 'SKK ' + labels[engine.mode];
     badge.title = 'Toggle SKK: Ctrl+Shift+Space';
     const preedit = document.createElement('span');
@@ -176,6 +179,7 @@ export class UI {
       const start = Math.floor(engine.index / 5) * 5;
       engine.candidates.slice(start, start + 5).forEach((candidate, offset) => {
         const button = document.createElement('button');
+        if (registering) button.tabIndex = -1;
         button.textContent = `${offset + 1}. ${candidate.text}${engine.display(engine.okuri)}`;
         button.title = `${candidate.text}${engine.display(engine.okuri)}${candidate.annotation ? ' — ' + candidate.annotation : ''}`;
         button.classList.toggle('selected', start + offset === engine.index);
@@ -209,11 +213,12 @@ export class UI {
       if (engine.active) head.append(note);
       else preedit.replaceWith(note);
     }
+    preedit.scrollLeft = preedit.scrollWidth;
+    if (registering) return;
     this.panel.style.left = '8px';
     const rect =
       this.inlinePreedit.measure(editor)?.caret ??
       (componentFor(editor)?.root ?? editor).getBoundingClientRect();
-    preedit.scrollLeft = preedit.scrollWidth;
     this.panel.style.left =
       Math.max(8, Math.min(rect.left, innerWidth - this.panel.offsetWidth - 8)) + 'px';
     const height = this.panel.offsetHeight;
@@ -247,9 +252,16 @@ export class UI {
     this.settings.showModal();
     return dialog;
   }
-  close(): void {
+  close(returnTo: Editor | null = null): void {
+    if (this.settings.contains(this.panel)) {
+      this.panel.hidden = true;
+      this.root.append(this.panel);
+      this.clearMessage();
+      this.lastEditor = returnTo;
+    }
     this.settings.close();
     this.settings.hidden = true;
+    this.settings.replaceChildren();
     this.onCancel = () => {};
   }
 }

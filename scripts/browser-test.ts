@@ -1,3 +1,4 @@
+import { checkRegistration } from '../test/registration.browser.ts';
 import { checkUX } from '../test/ux.browser.ts';
 import assert from 'node:assert/strict';
 import { checkGitHubSearch, githubSearchFixture } from '../test/github-search.browser.ts';
@@ -133,6 +134,10 @@ try {
       async function uiText() {
         return page.evaluate(() => window.__skkUI.textContent ?? '');
       }
+      await load();
+      await checkRegistration(page);
+      console.log(`${name}: recursive SKK registration passed`);
+      await page.evaluate(() => localStorage.clear());
       await load();
       await checkUX(page);
       console.log(`${name}: UX regressions passed`);
