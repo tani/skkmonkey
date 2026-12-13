@@ -3,10 +3,11 @@ import type { Learning } from './engine.ts';
 // Slate may acknowledge several keystrokes after the first paste. Keep each
 // commit's learning tied to the exact text that eventually reaches the model.
 export class Edits {
-  private readonly parts: { text: string; learning?: Learning }[] = [];
+  private readonly parts: { text: string; learning?: Learning[] }[] = [];
 
-  append(text: string, learning?: Learning): void {
-    if (text) this.parts.push({ text, learning });
+  append(text: string, learning?: Learning, nested?: Learning[]): void {
+    if (text)
+      this.parts.push({ text, learning: learning ? [...(nested ?? []), learning] : nested });
   }
 
   get text(): string {
@@ -27,7 +28,7 @@ export class Edits {
 
   accept(learn: (key: string, text: string) => void): void {
     for (const { learning } of this.parts) {
-      if (learning) learn(learning.key, learning.text);
+      for (const entry of learning ?? []) learn(entry.key, entry.text);
     }
     this.parts.length = 0;
   }

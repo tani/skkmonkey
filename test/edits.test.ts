@@ -16,3 +16,16 @@ test('queued edits learn once, after the model accepts the surviving candidates'
   assert.deepEqual(learned, [['にほん', '日本']]);
   assert.equal(edits.text, '');
 });
+
+test('nested registrations are accepted or discarded with the outer insertion', () => {
+  const edits = new Edits();
+  const inner = { key: 'inner', text: '日本' };
+  const outer = { key: 'outer', text: '日本語' };
+  edits.append(outer.text, outer, [inner]);
+  edits.backspace();
+  edits.accept(() => assert.fail('partially deleted registration'));
+  edits.append(outer.text, outer, [inner]);
+  const learned: string[] = [];
+  edits.accept((key) => learned.push(key));
+  assert.deepEqual(learned, ['inner', 'outer']);
+});

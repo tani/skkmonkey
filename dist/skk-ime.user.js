@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SKK Browser IME
 // @namespace    cc.tani.skk-userscript
-// @version      0.3.14
+// @version      0.3.15
 // @description  Local SKK Japanese input; TypeScript, skkeleton kana rules, local dictionaries
 // @match        https://*/*
 // @match        http://*/*
@@ -105,10 +105,10 @@ misrepresented as being the original software.
 	// src/edits.ts
 	var Edits = class {
 		parts = [];
-		append(text, learning) {
+		append(text, learning, nested) {
 			if (text) this.parts.push({
 				text,
-				learning
+				learning: learning ? [...nested ?? [], learning] : nested
 			});
 		}
 		get text() {
@@ -126,7 +126,7 @@ misrepresented as being the original software.
 			}
 		}
 		accept(learn) {
-			for (const { learning } of this.parts) if (learning) learn(learning.key, learning.text);
+			for (const { learning } of this.parts) for (const entry of learning ?? []) learn(entry.key, entry.text);
 			this.parts.length = 0;
 		}
 	};
@@ -153,6 +153,32 @@ misrepresented as being the original software.
 			return true;
 		}
 		return editor.ownerDocument.execCommand("insertText", false, text) && editor.value === next;
+	}
+	// src/keys.ts
+	function skkKey(event) {
+		if (event.isComposing || event.keyCode === 229) return null;
+		if ([
+			"Control",
+			"Shift",
+			"Alt",
+			"Meta",
+			"AltGraph"
+		].includes(event.key)) return null;
+		if (event.ctrlKey && !event.altKey && !event.metaKey) {
+			if (event.shiftKey && event.code === "Space") return "toggle";
+			const key = event.key.toLowerCase();
+			if (!event.shiftKey && [
+				"j",
+				"g",
+				"h"
+			].includes(key)) return "C-" + key;
+		}
+		if (event.ctrlKey || event.altKey || event.metaKey) return "shortcut";
+		return event.key;
+	}
+	function consume(event) {
+		event.preventDefault();
+		event.stopImmediatePropagation();
 	}
 	// src/kana-table.ts
 	var kanaTable = [
@@ -758,6 +784,144 @@ misrepresented as being the original software.
 			return true;
 		}
 	};
+	// src/registration.ts
+	function openRegistration(ui, dictionary, request, finish) {
+		const dialog = ui.dialog("単語登録");
+		const heading = dialog.querySelector("h2");
+		const description = document.createElement("p");
+		const field = document.createElement("div");
+		const panel = document.createElement("div");
+		panel.className = "registration";
+		panel.append(ui.panel);
+		const help = document.createElement("p");
+		help.className = "note";
+		help.textContent = "変換中の Enter で候補を確定、入力後の Enter で登録。Esc で一段戻ります。";
+		const actions = document.createElement("div");
+		actions.className = "actions";
+		const accept = document.createElement("button");
+		accept.textContent = "登録";
+		const cancel = document.createElement("button");
+		cancel.textContent = "取消";
+		actions.append(accept, cancel);
+		dialog.append(description, field, panel, help, actions);
+		function start(parent, entry, path, done) {
+			const local = new Dictionary();
+			local.base = parent.base;
+			Object.assign(local.user, parent.user);
+			const nested = [];
+			const engine = new Engine(local);
+			engine.setMode("hiragana");
+			const input = document.createElement("input");
+			input.type = "text";
+			input.autocomplete = "off";
+			input.setAttribute("aria-label", "登録する単語");
+			function insert(text) {
+				engine.takeLearning();
+				if (!text || insertInput(input, text)) return true;
+				ui.message("変換結果を挿入できませんでした。");
+				return false;
+			}
+			function toggle() {
+				insert(engine.setMode(engine.mode === "ascii" ? "hiragana" : "ascii"));
+				render();
+			}
+			function render() {
+				ui.render(engine, input, (index) => {
+					engine.index = index;
+					insert(engine.finish());
+					render();
+				}, void 0, toggle);
+			}
+			function settle() {
+				if (!engine.active) return;
+				insert(engine.finish());
+				render();
+			}
+			function submit() {
+				if (engine.active && !insert(engine.finish())) return;
+				if (!input.value || /[\r\n/;]/.test(input.value) || input.value.length > 1e3) {
+					ui.message("1〜1000文字で、改行、/、; を含めずに入力してください。");
+					input.focus();
+					render();
+					return;
+				}
+				done(input.value, nested);
+			}
+			function show() {
+				const title = "単語登録: " + [...path, entry.key].join(" › ");
+				heading.textContent = title;
+				ui.settings.setAttribute("aria-label", title);
+				description.textContent = `${entry.reading} の表記を SKK で入力してください。送り仮名は自動で付きます。`;
+				field.replaceChildren(input);
+				ui.onCancel = () => done();
+				cancel.onclick = ui.onCancel;
+				accept.onclick = submit;
+				input.focus();
+			}
+			function register(child) {
+				const startAt = input.selectionStart;
+				const endAt = input.selectionEnd;
+				start(local, child, [...path, entry.key], (word, children = []) => {
+					show();
+					input.setSelectionRange(startAt, endAt);
+					if (word && insert(engine.register(word))) for (const learning of [...children, {
+						key: child.key,
+						text: word
+					}]) {
+						local.learn(learning.key, learning.text);
+						nested.push(learning);
+					}
+					render();
+				});
+			}
+			input.addEventListener("keydown", (event) => {
+				const key = skkKey(event);
+				if (key === null) return;
+				ui.clearMessage();
+				if (key === "toggle") {
+					consume(event);
+					toggle();
+					return;
+				}
+				if (key === "shortcut") {
+					if (engine.active && event.key.toLowerCase() === "z") {
+						consume(event);
+						engine.reset();
+						render();
+					} else settle();
+					return;
+				}
+				if (!engine.active && (key === "Enter" || key === "C-g" || key === "Escape")) {
+					consume(event);
+					if (key === "Enter") submit();
+					else done();
+					return;
+				}
+				const result = engine.handle(key);
+				if (!result.handled) {
+					if (key === "Tab" || key.startsWith("Arrow") || [
+						"Home",
+						"End",
+						"Delete"
+					].includes(key)) settle();
+					return;
+				}
+				consume(event);
+				if (result.invalidCandidate) ui.message("この番号の候補はありません。");
+				if (insert(result.committed) && result.registration) register(result.registration);
+				else render();
+			});
+			for (const type of [
+				"pointerdown",
+				"paste",
+				"cut",
+				"compositionstart"
+			]) input.addEventListener(type, settle);
+			show();
+			render();
+		}
+		start(dictionary, request, [], finish);
+	}
 	// src/editors/shared/edit-context.ts
 	function nativeContext(element) {
 		const context = element.editContext;
@@ -1661,6 +1825,7 @@ ime /IME;Input Method Editor/
 	};
 	var directPreeditDelay = 120;
 	var UI = class {
+		onToggle;
 		host = document.createElement("div");
 		root;
 		panel;
@@ -1678,6 +1843,7 @@ ime /IME;Input Method Editor/
 		showDirectPreedit = false;
 		refresh = () => {};
 		constructor(onToggle) {
+			this.onToggle = onToggle;
 			this.host.style.cssText = "all:initial;font:14px/1.5 system-ui,sans-serif;color:#182331;color-scheme:light;position:fixed;inset:0;margin:0;border:0;padding:0;width:auto;height:auto;background:transparent;pointer-events:none;z-index:2147483647";
 			this.root = this.host.attachShadow({ mode: "closed" });
 			const style = document.createElement("style");
@@ -1700,6 +1866,8 @@ ime /IME;Input Method Editor/
       .dialog{background:white;border-radius:10px;padding:24px;width:min(590px,95vw);max-height:90vh;overflow:auto}
       h2{margin:0 0 12px;font-size:20px}p{margin:10px 0}label{display:block;margin:12px 0}
       input[type=text]{width:100%;padding:8px;border:1px solid #9caec1;border-radius:5px}
+      .registration{min-height:64px;margin-top:8px}
+      .registration .panel{position:static;max-width:100%;box-shadow:none;border:0;padding:4px 0}
       .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}[hidden]{display:none!important}
     `;
 			this.root.append(style);
@@ -1708,23 +1876,20 @@ ime /IME;Input Method Editor/
 			this.panel.className = "panel";
 			this.panel.hidden = true;
 			this.panel.addEventListener("pointerdown", (e) => e.preventDefault());
-			this.panel.addEventListener("click", (e) => {
-				if (e.target.closest("[data-toggle]")) onToggle();
-			});
 			this.settings = document.createElement("dialog");
 			this.settings.addEventListener("cancel", (e) => {
 				e.preventDefault();
 				this.onCancel();
 			});
 			this.settings.addEventListener("keydown", (e) => {
-				if (e.isComposing) return;
+				if (e.isComposing || e.keyCode === 229) return;
 				if (e.key === "Escape") {
 					e.preventDefault();
 					e.stopPropagation();
 					this.onCancel();
 				}
 				if (e.key !== "Tab") return;
-				const focusable = Array.from(this.settings.querySelectorAll("input, select, button"));
+				const focusable = Array.from(this.settings.querySelectorAll("input, select, .actions button"));
 				const next = focusable.findIndex((item) => item === this.root.activeElement) + (e.shiftKey ? -1 : 1);
 				if (next < 0 || next >= focusable.length) {
 					e.preventDefault();
@@ -1757,8 +1922,9 @@ ime /IME;Input Method Editor/
 				this.refresh();
 			}, 3500);
 		}
-		render(engine, editor, choose, recover) {
-			this.refresh = () => this.render(engine, editor, choose, recover);
+		render(engine, editor, choose, recover, toggle = this.onToggle) {
+			this.refresh = () => this.render(engine, editor, choose, recover, toggle);
+			const registering = this.settings.contains(this.panel);
 			if (this.settings.hidden) this.mount(editor);
 			const focused = editor !== this.lastEditor;
 			if (focused) this.clearMessage();
@@ -1775,8 +1941,8 @@ ime /IME;Input Method Editor/
 			this.renderInline(engine, editor);
 			const direct = engine.phase === "direct";
 			if (engine.active) this.modeNotice = false;
-			const canShow = !!editor && this.settings.hidden;
-			const directPending = canShow && direct && engine.mode !== "hiragana" ? engine.romaji.pending : "";
+			const canShow = !!editor && (this.settings.hidden || registering);
+			const directPending = canShow && !registering && direct && engine.mode !== "hiragana" ? engine.romaji.pending : "";
 			if (directPending !== this.directPending) {
 				this.directPending = directPending;
 				clearTimeout(this.directTimer);
@@ -1786,15 +1952,16 @@ ime /IME;Input Method Editor/
 					this.refresh();
 				}, directPreeditDelay);
 			}
-			const preeditText = direct && !this.showDirectPreedit ? "" : engine.preedit;
-			const hidden = !canShow || !(preeditText || this.modeNotice || this.status || recover);
+			const preeditText = direct && !registering && !this.showDirectPreedit ? "" : engine.preedit;
+			const hidden = !canShow || !(registering || preeditText || this.modeNotice || this.status || recover);
 			if (this.panel.hidden !== hidden) this.panel.hidden = hidden;
 			if (!editor || hidden) return;
 			this.panel.replaceChildren();
 			const head = document.createElement("div");
 			head.className = "head";
 			const badge = document.createElement("button");
-			badge.dataset.toggle = "";
+			badge.addEventListener("click", toggle);
+			if (registering) badge.tabIndex = -1;
 			badge.textContent = "SKK " + labels[engine.mode];
 			badge.title = "Toggle SKK: Ctrl+Shift+Space";
 			const preedit = document.createElement("span");
@@ -1810,6 +1977,7 @@ ime /IME;Input Method Editor/
 				const start = Math.floor(engine.index / 5) * 5;
 				engine.candidates.slice(start, start + 5).forEach((candidate, offset) => {
 					const button = document.createElement("button");
+					if (registering) button.tabIndex = -1;
 					button.textContent = `${offset + 1}. ${candidate.text}${engine.display(engine.okuri)}`;
 					button.title = `${candidate.text}${engine.display(engine.okuri)}${candidate.annotation ? " — " + candidate.annotation : ""}`;
 					button.classList.toggle("selected", start + offset === engine.index);
@@ -1836,9 +2004,10 @@ ime /IME;Input Method Editor/
 				if (engine.active) head.append(note);
 				else preedit.replaceWith(note);
 			}
+			preedit.scrollLeft = preedit.scrollWidth;
+			if (registering) return;
 			this.panel.style.left = "8px";
 			const rect = this.inlinePreedit.measure(editor)?.caret ?? (componentFor(editor)?.root ?? editor).getBoundingClientRect();
-			preedit.scrollLeft = preedit.scrollWidth;
 			this.panel.style.left = Math.max(8, Math.min(rect.left, innerWidth - this.panel.offsetWidth - 8)) + "px";
 			const height = this.panel.offsetHeight;
 			const bottom = rect.bottom + 5;
@@ -1864,9 +2033,16 @@ ime /IME;Input Method Editor/
 			this.settings.showModal();
 			return dialog;
 		}
-		close() {
+		close(returnTo = null) {
+			if (this.settings.contains(this.panel)) {
+				this.panel.hidden = true;
+				this.root.append(this.panel);
+				this.clearMessage();
+				this.lastEditor = returnTo;
+			}
 			this.settings.close();
 			this.settings.hidden = true;
+			this.settings.replaceChildren();
 			this.onCancel = () => {};
 		}
 	};
@@ -1915,10 +2091,6 @@ ime /IME;Input Method Editor/
 		"PageDown",
 		"Delete"
 	]);
-	function consume(event) {
-		event.preventDefault();
-		event.stopImmediatePropagation();
-	}
 	async function main() {
 		const [source, user, resource] = await Promise.all([
 			GM_getValue(SOURCE_KEY, ""),
@@ -1956,6 +2128,7 @@ ime /IME;Input Method Editor/
 			});
 		}
 		function render() {
+			if (registering) return;
 			const target = editor;
 			const draft = target && drafts.get(target);
 			ui.render(engine, editor, (index) => {
@@ -2076,10 +2249,10 @@ ime /IME;Input Method Editor/
 			edits.accept((key, text) => dictionary.learn(key, text));
 			save();
 		}
-		function commit(text) {
+		function commit(text, nested) {
 			if (!text) return true;
 			const edits = pending?.queued ?? new Edits();
-			edits.append(text, engine.takeLearning());
+			edits.append(text, engine.takeLearning(), nested);
 			return !!pending || insert(edits);
 		}
 		function insert(edits) {
@@ -2130,26 +2303,18 @@ ime /IME;Input Method Editor/
 			return element;
 		}
 		function register(key, reading) {
+			if (pending) {
+				ui.message("入力の反映後にもう一度変換してください。");
+				return;
+			}
 			registering = true;
 			const original = editor;
 			const originalBookmark = bookmark;
-			const dialog = ui.dialog(`単語登録: ${key}`);
-			const description = document.createElement("p");
-			description.textContent = `${reading} の漢字部分を入力してください。送り仮名は自動で付加します。OS の IME または貼り付けを使用できます。`;
-			const input = document.createElement("input");
-			input.type = "text";
-			input.autocomplete = "off";
-			input.setAttribute("aria-label", "登録する単語");
-			const note = document.createElement("p");
-			note.className = "note";
-			const actions = document.createElement("div");
-			actions.className = "actions";
-			const close = (accept) => {
-				if (accept && (!input.value || /[\r\n/;]/.test(input.value) || input.value.length > 1e3)) {
-					note.textContent = "空文字、改行、/、; は登録できません。";
-					return;
-				}
-				ui.close();
+			openRegistration(ui, dictionary, {
+				key,
+				reading
+			}, (word, nested) => {
+				ui.close(original);
 				const restored = originalBookmark?.restoreFocus() ?? false;
 				if (restored && original) bookmark = new Bookmark(original);
 				else {
@@ -2158,20 +2323,9 @@ ime /IME;Input Method Editor/
 					ui.message("登録中に入力位置が変わったため変換を取り消しました。");
 				}
 				registering = false;
-				if (accept && restored) commit(engine.register(input.value));
+				if (word && restored) commit(engine.register(word), nested);
 				render();
-			};
-			actions.append(button("登録", () => close(true)), button("取消", () => close(false)));
-			ui.onCancel = () => close(false);
-			input.addEventListener("keydown", (e) => {
-				if (e.isComposing) return;
-				if (e.key === "Enter") {
-					e.preventDefault();
-					close(true);
-				}
 			});
-			dialog.append(description, input, note, actions);
-			input.focus();
 		}
 		function download(name, text) {
 			const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
@@ -2182,6 +2336,7 @@ ime /IME;Input Method Editor/
 			setTimeout(() => URL.revokeObjectURL(url), 1e3);
 		}
 		function settings() {
+			if (!ui.settings.hidden) return;
 			settle();
 			const original = editor;
 			const dialog = ui.dialog("SKK 辞書設定");
@@ -2303,14 +2458,9 @@ ime /IME;Input Method Editor/
 			}
 		}, true);
 		document.addEventListener("keydown", (e) => {
-			if (!ui.settings.hidden || e.isComposing || e.keyCode === 229) return;
-			if ([
-				"Control",
-				"Shift",
-				"Alt",
-				"Meta",
-				"AltGraph"
-			].includes(e.key)) return;
+			if (!ui.settings.hidden) return;
+			const key = skkKey(e);
+			if (key === null) return;
 			const target = findEditor(e.composedPath());
 			if (!target) return;
 			if (target !== editor) {
@@ -2334,29 +2484,24 @@ ime /IME;Input Method Editor/
 			}
 			ui.clearMessage();
 			bookmark ??= new Bookmark(editor);
-			if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === "Space") {
+			if (key === "toggle") {
 				consume(e);
 				toggle();
 				return;
 			}
-			const key = e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && [
-				"j",
-				"g",
-				"h"
-			].includes(e.key.toLowerCase()) ? "C-" + e.key.toLowerCase() : e.key;
 			if (pending && !engine.active && (key === "Backspace" || key === "C-h")) {
 				consume(e);
 				pending.queued.backspace();
 				render();
 				return;
 			}
-			if (pending && (movement.has(key) || key === "Tab" || (e.ctrlKey || e.metaKey) && !key.startsWith("C-") || !engine.active && (key === "Enter" || engine.mode === "ascii"))) {
+			if (pending && (movement.has(key) || key === "Tab" || (e.ctrlKey || e.metaKey) && key === "shortcut" || !engine.active && (key === "Enter" || engine.mode === "ascii"))) {
 				consume(e);
 				ui.message("入力を反映中です。反映後にもう一度操作してください。");
 				render();
 				return;
 			}
-			if (e.altKey || e.metaKey || e.ctrlKey && !key.startsWith("C-")) {
+			if (key === "shortcut") {
 				if (engine.active && e.key.toLowerCase() === "z") {
 					consume(e);
 					engine.reset();

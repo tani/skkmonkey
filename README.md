@@ -93,8 +93,8 @@ SKK-JISYO.L; personal registrations and learned candidates take priority over bo
 
 - UTF-8 and EUC-JP files are supported, up to 32 MiB. Import replaces the previous
   imported dictionary; SKK-JISYO.L and the starter fallback remain available.
-- Unknown words or Space past the last candidate open registration. Enter the
-  kanji stem with your OS IME or paste; okuri is appended automatically.
+- Unknown words or Space past the last candidate open the registration dialog.
+  SKK starts in hiragana mode inside the dialog. You can also paste or use the OS IME.
 - Candidates are learned after the editor accepts the insertion. Personal entries can be exported as SKK text.
 - Dictionaries are stored locally by the userscript manager. Reload other tabs
   to pick up changes; simultaneous registration across tabs is not synchronized.
@@ -104,6 +104,20 @@ The full dictionary is downloaded by the manager, not embedded in the bundle.
 SKK-JISYO.L is licensed under GPL-2.0-or-later; its copyright and license notices
 remain in the cached upstream resource. Script updates refresh it according to
 your manager’s resource update settings.
+
+### Registering a word with SKK
+
+For example, to enter 日本大学 in the registration field, type `Nihon`, Space,
+Enter, then `Daigaku`, Space, Enter. Press Enter once more to register the
+whole word and insert it at the original selection. For an okuri reading, enter
+only the stem. SKK appends the ending automatically.
+
+The dialog supports the same conversion keys as the page. If another word is
+missing, register it inside the current entry. The new word is available
+immediately in the parent field. Escape or Ctrl+G steps back from a candidate
+to its reading, clears a reading, or cancels one registration level when no
+conversion is active. The original input mode is preserved. Nested entries are
+saved together only after the page accepts the final insertion.
 
 ## Supported editors
 
@@ -146,7 +160,7 @@ that would exceed `maxlength`. If a script moves focus before confirmation, the
 original field is updated with `setRangeText`, which may not preserve undo. The
 panel follows the caret when measurable and falls back to the field edge. In a
 modal, SKK places the panel inside the active top layer. Tab and Shift+Tab stay
-within the registration dialog and Escape cancels from any control.
+within the registration dialog. Escape also works from the action buttons.
 
 If the page moves the caret during conversion, SKK cancels the stale conversion
 and consumes a following Enter, Backspace or Delete to protect the draft.
@@ -157,7 +171,7 @@ to insert the unsent suffix at the current caret. Recovery is local to that
 editor element and lasts only while the page keeps it alive.
 
 Halfwidth katakana, numeric conversion, AZIK/custom kana tables, skkserv,
-dictionary completion, and recursive SKK registration are not implemented.
+and dictionary completion are not implemented.
 Tests use userscript-manager API shims; actual extension sessions and arbitrary
 production websites have not been tested. See [VALIDATION.md](VALIDATION.md)
 for the test matrix.
